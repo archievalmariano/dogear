@@ -6,7 +6,7 @@
 // credential). NOT DEPLOYED; inert until WATCH_ENABLED is "true".
 import { CannotRead, createClient } from "./github.js";
 import { readServed } from "./served.js";
-import { daily, friday, monday } from "./checks.js";
+import { daily, friday, monday, scheduledPromotesToday } from "./checks.js";
 import { buildAlert, sendAlert } from "./alert.js";
 import { currentMonday, dayStart, fridayStart, mondayRollover } from "./time.js";
 
@@ -33,19 +33,66 @@ const pickRun = (r) => ({ id: r.id, event: r.event, head_branch: r.head_branch, 
   conclusion: r.conclusion, run_attempt: r.run_attempt, created_at: r.created_at });
 const pickJob = (j) => ({ id: j.id, name: j.name, status: j.status, conclusion: j.conclusion });
 
-async function runsSince(client, workflow, since, event) {
+async function listRuns(client, workflow, since, event) {
   const query = [event ? `event=${event}` : null, "branch=main", `created=${encodeURIComponent(`>=${iso(since)}`)}`,
     "per_page=30"].filter(Boolean).join("&");
   const body = await client.getJson(`actions/workflows/${workflow}/runs?${query}`);
   if (!body || !Array.isArray(body.workflow_runs)) throw new CannotRead("malformed run list");
-  const runs = body.workflow_runs.map(pickRun);
-  const jobsById = {};
-  for (const run of runs) {
-    const jobs = await client.getJson(`actions/runs/${run.id}/jobs?per_page=50`);
-    if (!jobs || !Array.isArray(jobs.jobs)) throw new CannotRead("malformed job list");
-    jobsById[run.id] = jobs.jobs.map(pickJob);
+  return body;
+}
+
+const PENDING_STATUSES = new Set(["queued", "in_progress", "requested", "waiting", "pending"]);
+const hasStatus = (record) => record?.status === "completed"
+  ? typeof record.conclusion === "string" && record.conclusion.length > 0
+  : PENDING_STATUSES.has(record?.status);
+
+async function readJobs(client, path, firstAttempt = false) {
+  const body = await client.getJson(`${path}/jobs?per_page=50`);
+  if (!body || !Array.isArray(body.jobs)) throw new CannotRead("malformed job list");
+  if (firstAttempt && (body.total_count > body.jobs.length || body.jobs.some((j) =>
+    !j || typeof j.name !== "string" || !hasStatus(j)))) {
+    throw new CannotRead("incomplete or malformed first-attempt jobs");
   }
+  return body.jobs.map(pickJob);
+}
+
+async function runsSince(client, workflow, since, event) {
+  const { workflow_runs } = await listRuns(client, workflow, since, event);
+  const runs = workflow_runs.map(pickRun);
+  const jobsById = {};
+  for (const run of runs) jobsById[run.id] = await readJobs(client, `actions/runs/${run.id}`);
   return { runs, jobsById };
+}
+
+async function dailyPromoteEvidence(client, now) {
+  const body = await listRuns(client, "dogear-promote.yml", dayStart(now), "schedule");
+  if (body.total_count > body.workflow_runs.length || body.workflow_runs.some((r) =>
+    !r || typeof r.event !== "string" || typeof r.head_branch !== "string"
+      || typeof r.created_at !== "string" || !Number.isFinite(Date.parse(r.created_at))
+      || !Number.isSafeInteger(r.id) || r.id < 1)) {
+    throw new CannotRead("incomplete or malformed promote run list");
+  }
+  const runs = scheduledPromotesToday(body.workflow_runs.map(pickRun), now);
+  const jobsById = {}, firstAttemptsById = {};
+  for (const run of runs) {
+    const path = `actions/runs/${run.id}/attempts/1`;
+    try {
+      if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) {
+        throw new CannotRead("missing promote attempt number");
+      }
+      const first = run.run_attempt === 1 ? run : await client.getJson(path);
+      if (!first || first.id !== run.id || first.run_attempt !== 1 || !hasStatus(first)
+          || (run.run_attempt > 1 && first.status !== "completed")) {
+        throw new CannotRead("malformed first promote attempt");
+      }
+      jobsById[run.id] = await readJobs(client, path, true);
+      if (run.run_attempt > 1) firstAttemptsById[run.id] = pickRun(first);
+    } catch (err) {
+      if (!(err instanceof CannotRead)) throw err;
+      jobsById[run.id] = null;
+    }
+  }
+  return { runs, jobsById, firstAttemptsById };
 }
 
 export async function runCheck({ check, final }, client, now, target, fetchImpl = fetch) {
@@ -75,11 +122,11 @@ export async function runCheck({ check, final }, client, now, target, fetchImpl 
     const body = await client.getJson(`actions/workflows/${wf}`);
     workflows[wf] = body && typeof body.state === "string" ? body.state : "unknown";
   }
-  const { runs, jobsById } = await runsSince(client, "dogear-promote.yml", dayStart(now), "schedule");
+  const promote = await dailyPromoteEvidence(client, now);
   const commits = await client.getJson("commits?sha=main&per_page=1");
   const lastCommitDate = Array.isArray(commits) && commits[0] && commits[0].commit && commits[0].commit.committer
     ? commits[0].commit.committer.date : null;
-  return daily({ workflows, runs, jobsById, lastCommitDate, now, target });
+  return daily({ workflows, ...promote, lastCommitDate, now, target });
 }
 
 export default {
@@ -107,7 +154,7 @@ export default {
       findings = [{ code: failure ? "WATCHDOG_ERROR" : "WATCHDOG_CANNOT_READ", week: currentMonday(now), runIds: [] }];
     }
     log({ level: findings.length ? "warn" : "info", msg: "check done", check: plan.check, final: plan.final, target,
-      findings: findings.map((f) => ({ code: f.code, week: f.week, runIds: f.runIds })) });
+      findings: findings.map(({ code, week, runIds, observedDate, attempt }) => ({ code, week, runIds, observedDate, attempt })) });
     let sendError = null;
     for (const f of findings) {
       try {

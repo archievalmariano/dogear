@@ -355,7 +355,7 @@ CLEAR, 15 October 2026). **Not enabled by this code:** the owner creates the
 
 ### 4c. The watchdog (`hosting/dogear-scheduler`; DOGEAR-WATCHDOG-PLAN rev 4 and DOGEAR-WATCHDOG-ALERTS-PLAN rev 2, Codex CLEAR)
 
-A Cloudflare Worker with Cron Triggers. **Read-only:** GitHub `GET` only, to five
+A Cloudflare Worker with Cron Triggers. **Read-only:** GitHub `GET` only, to
 allowlisted endpoints, with a fine-grained token (Actions, Contents, Metadata: **read**;
 the job-log redirect is fetched without it), and the public host's `/current.json` and
 issue. It never dispatches, reruns, stages, promotes, holds or resumes; its source holds
@@ -377,10 +377,16 @@ no request method (tested). **Inert** until `WATCH_ENABLED` is `"true"` (a revie
   served with its recorded SHA-256, and the latest right-target promote run since Monday
   06:00 (scheduled or manual) succeeded. Otherwise `ISSUE_UNSERVED`,
   `MONDAY_UNVERIFIED`, `MONDAY_HELD`, `MONDAY_NOT_PUBLISHED` or `HOST_UNREADABLE`.
-- **Daily 16:00:** today's scheduled promote run (Manila day; 7 h 53 min of grace after
-  08:07, against observed delays of up to 5 h 23 min) completed with `success` (`SCHEDULE_DROPPED`, `PROMOTE_RUN_FAILED`,
-  `PROMOTE_RUN_PENDING`, `EMERGENCY_STOP`); stage and promote are `active`
-  (`WORKFLOW_DISABLED`); `main`'s last commit is under 50 days old (`INACTIVITY_SOON`).
+- **Daily 16:00:** a scheduled promote run on `main` must be created between Manila
+  midnight and the check (7 h 53 min of grace after 08:07). `SCHEDULE_DROPPED`
+  means the active promote workflow has no run in that window. The alert names the
+  observed date and the issue week. With a run present, attempt 1 supplies the outcome
+  (`PROMOTE_RUN_FAILED`, `PROMOTE_RUN_PENDING`, `EMERGENCY_STOP`, `WRONG_TARGET`,
+  or `WATCHDOG_CANNOT_READ`). The watchdog reads attempt-1 jobs for each candidate
+  and fetches attempt-1 run status when GitHub lists a rerun. A later rerun does not
+  change the first attempt's outcome. Among eligible runs, the newest still supplies the
+  promote outcome. Stage and promote must be `active` (`WORKFLOW_DISABLED`), and
+  `main`'s last commit must be under 50 days old (`INACTIVITY_SOON`).
 - **Its own failures:** `WATCHDOG_CANNOT_READ` (GitHub unreadable, rate-limited, a result
   line missing), `WATCHDOG_ERROR` (then the invocation fails).
 - **Alerts:** one **issue per finding** in the private repository

@@ -19,22 +19,25 @@ export const MESSAGES = Object.freeze({
   MONDAY_HELD: "This week is held: the promote run did not succeed and the previous issue stays current.",
   HOST_UNREADABLE: "The public manifest could not be read or is not valid.",
   WORKFLOW_DISABLED: "The stage or promote workflow is disabled (manually, or by GitHub after inactivity).",
-  SCHEDULE_DROPPED: "No scheduled promote run started today.",
-  PROMOTE_RUN_FAILED: "Today's scheduled promote run did not succeed.",
-  PROMOTE_RUN_PENDING: "Today's scheduled promote run has not finished.",
+  SCHEDULE_DROPPED: "No scheduled promote run was created by the daily deadline for the observed Manila date.",
+  PROMOTE_RUN_FAILED: "The first attempt of today's scheduled promote run did not succeed.",
+  PROMOTE_RUN_PENDING: "The first attempt of today's scheduled promote run has not finished.",
   INACTIVITY_SOON: "The repository has had no commit on main for over 50 days; GitHub will disable the schedules at 60.",
   WATCHDOG_CANNOT_READ: "The watchdog could not read GitHub or a run's result, so it cannot confirm this check.",
   WATCHDOG_ERROR: "The watchdog failed while running this check.",
   WATCHDOG_TEST: "One-time test of the DOGEAR watchdog alert channel. Confirm it arrived, then close this issue.",
 });
 
-export function buildAlert({ check, target, owner, repo }, { code, week, runIds }) {
+export function buildAlert({ check, target, owner, repo }, { code, week, runIds, observedDate, attempt }) {
   if (!Object.hasOwn(MESSAGES, code)) throw new Error(`dogear-scheduler: unknown alert code ${code}`);
   const links = runIds.filter((id) => Number.isSafeInteger(id))
-    .map((id) => `https://github.com/${owner}/${repo}/actions/runs/${id}`);
-  const lines = [`Check: ${check}`, `Target: ${target}`, `Week: ${week}`, `Code: ${code}`, "", MESSAGES[code],
+    .map((id) => `https://github.com/${owner}/${repo}/actions/runs/${id}${attempt === 1 ? "/attempts/1" : ""}`);
+  const dropped = code === "SCHEDULE_DROPPED";
+  const dates = dropped ? [`Observed Manila date: ${observedDate}`, `Issue week: ${week}`] : [`Week: ${week}`];
+  const subjectDate = dropped ? `${observedDate} (issue week ${week})` : week;
+  const lines = [`Check: ${check}`, `Target: ${target}`, ...dates, `Code: ${code}`, "", MESSAGES[code],
     ...(links.length ? ["", ...links] : [])];
-  return { subject: `DOGEAR watchdog: ${code} ${week}`, text: lines.join("\n") + "\n" };
+  return { subject: `DOGEAR watchdog: ${code} ${subjectDate}`, text: lines.join("\n") + "\n" };
 }
 
 // Delivered only if the issue was created AND the owner is still assigned: GitHub drops

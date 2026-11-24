@@ -1,9 +1,10 @@
 // The watchdog's decisions (PLAN §2). Pure: every input is fetched elsewhere and
 // passed in, so each table row is a test. A finding is { code, week, runIds }:
-// numeric run ids only, never names, titles or log text.
+// numeric run ids only, never names, titles or log text. Missing daily starts also
+// carry the observed Manila date.
 
 import { runState, runTarget } from "./github.js";
-import { currentMonday, dayStart, fridayStart, mondayRollover, nextMonday, DAY_MS } from "./time.js";
+import { currentMonday, dayStart, fridayStart, manilaDate, mondayRollover, nextMonday, DAY_MS } from "./time.js";
 
 const finding = (code, week, runIds = []) => ({ code, week, runIds });
 const newestFirst = (runs) => [...runs].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
@@ -12,11 +13,11 @@ const newestFirst = (runs) => [...runs].sort((a, b) => Date.parse(b.created_at) 
 // as evidence. Not-completed runs whose target is not known yet count as the
 // watched target's (pending); completed ones of unknown target are evidence only
 // as an emergency stop, otherwise unreadable.
-function byTarget(runs, jobsById, caller, target, week) {
+function byTarget(runs, jobsById, caller, target, week, targetFor = runTarget) {
   const evidence = [], wrong = [], findings = [];
   for (const run of newestFirst(runs)) {
     const jobs = jobsById[run.id] || [];
-    const t = runTarget(jobs, caller);
+    const t = targetFor(jobs, caller);
     if (t === "unknown") {
       if (run.status !== "completed" || runState(run, jobs, caller) === "stop") evidence.push(run);
       else findings.push(finding("WATCHDOG_CANNOT_READ", week, [run.id]));
@@ -86,29 +87,56 @@ export function monday({ runs, jobsById, served, now, final, target }) {
   return later("MONDAY_NOT_PUBLISHED");
 }
 
-// PLAN §2.3, at 16:00 Manila: the deadline for today's run.
-export function daily({ workflows, runs, jobsById, lastCommitDate, now, target }) {
+export function scheduledPromotesToday(runs, now) {
+  const since = dayStart(now).getTime();
+  return runs.filter((r) => r.event === "schedule" && r.head_branch === "main"
+    && Date.parse(r.created_at) >= since && Date.parse(r.created_at) <= now.getTime());
+}
+
+// A gate skipped because routing never succeeded does not prove a staging run.
+function dailyTarget(jobs, caller) {
+  const target = runTarget(jobs, caller);
+  return target === "staging" && !succeeded(job(jobs, `${caller} / route`)) ? "unknown" : target;
+}
+
+// PLAN §2.3, at 16:00 Manila: creation proves initiation. The first attempt's
+// jobs and outcome tell us what happened after initiation.
+export function daily({ workflows, runs, jobsById, firstAttemptsById = {}, lastCommitDate, now, target }) {
   const week = currentMonday(now);
   const out = [];
-  const disabled = ["dogear-stage.yml", "dogear-promote.yml"].filter((w) => !workflows[w] || workflows[w] !== "active");
-  if (disabled.length) out.push(finding("WORKFLOW_DISABLED", week));
-  const since = dayStart(now).getTime();
-  const today = runs.filter((r) => r.event === "schedule" && r.head_branch === "main"
-    && Date.parse(r.created_at) >= since && Date.parse(r.created_at) <= now.getTime());
-  const { evidence, findings } = byTarget(today, jobsById, "promote", target, week);
+  const promoteActive = workflows["dogear-promote.yml"] === "active";
+  if (!promoteActive || workflows["dogear-stage.yml"] !== "active") out.push(finding("WORKFLOW_DISABLED", week));
+  const today = scheduledPromotesToday(runs, now);
+  if (!today.length && promoteActive) {
+    out.push({ ...finding("SCHEDULE_DROPPED", week), observedDate: manilaDate(now) });
+  }
+
+  const readable = [];
+  for (const run of today) {
+    const first = run.run_attempt === 1 ? run : firstAttemptsById[run.id];
+    if (!first || !Array.isArray(jobsById[run.id])) {
+      out.push(finding("WATCHDOG_CANNOT_READ", week, [run.id]));
+    } else {
+      // Retain the schedule event's original creation time for ordering.
+      readable.push({ ...run, status: first.status, conclusion: first.conclusion });
+    }
+  }
+  const { evidence, findings } = byTarget(readable, jobsById, "promote", target, week, dailyTarget);
   out.push(...findings);
   const run = evidence[0];
-  if (!run) {
-    if (!disabled.length) out.push(finding("SCHEDULE_DROPPED", week));
-  } else {
+  if (run) {
     const state = runState(run, jobsById[run.id] || [], "promote");
     if (state === "stop") out.push(finding("EMERGENCY_STOP", week, [run.id]));
     else if (state === "failed") out.push(finding("PROMOTE_RUN_FAILED", week, [run.id]));
     else if (state === "pending") out.push(finding("PROMOTE_RUN_PENDING", week, [run.id]));
+    else if (!succeeded(job(jobsById[run.id], "promote / route"))
+        || !succeeded(job(jobsById[run.id], "promote / publish"))) {
+      out.push(finding("WATCHDOG_CANNOT_READ", week, [run.id]));
+    }
   }
   const last = Date.parse(lastCommitDate);
   if (!Number.isFinite(last)) out.push(finding("WATCHDOG_CANNOT_READ", week));
   else if (now.getTime() - last > 50 * DAY_MS) out.push(finding("INACTIVITY_SOON", week));
-  return out;
+  return out.map((f) => f.runIds.length ? { ...f, attempt: 1 } : f);
 }
 

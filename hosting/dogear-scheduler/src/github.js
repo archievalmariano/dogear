@@ -1,5 +1,5 @@
 // The watchdog's only way to GitHub: read-only. Every request is a plain GET (no
-// request method is ever set), to one of five allowlisted path shapes on the
+// request method is ever set), to an allowlisted path on the
 // configured repository. The token travels only in the Authorization header to
 // api.github.com, and is never sent to the job-log redirect target.
 
@@ -62,11 +62,13 @@ const decode = (bytes) => new TextDecoder("utf-8").decode(bytes);
 
 const API = "https://api.github.com";
 const WORKFLOWS = "(dogear-stage|dogear-promote)\\.yml";
-// Paths relative to /repos/<owner>/<repo>/ (PLAN §4: the five endpoints).
+// Paths relative to /repos/<owner>/<repo>/ (PUBLISHING §4c).
 const ALLOWED = [
   new RegExp(`^actions/workflows/${WORKFLOWS}$`),
   new RegExp(`^actions/workflows/${WORKFLOWS}/runs\\?[a-z_]+=[A-Za-z0-9_:>=%.-]+(&[a-z_]+=[A-Za-z0-9_:>=%.-]+)*$`),
   /^actions\/runs\/[0-9]+\/jobs\?per_page=[0-9]+$/,
+  /^actions\/runs\/[0-9]+\/attempts\/1$/,
+  /^actions\/runs\/[0-9]+\/attempts\/1\/jobs\?per_page=50$/,
   /^actions\/jobs\/[0-9]+\/logs$/,
   /^commits\?sha=main&per_page=1$/,
 ];
