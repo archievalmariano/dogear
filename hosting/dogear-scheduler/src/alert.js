@@ -28,7 +28,17 @@ export const MESSAGES = Object.freeze({
   WATCHDOG_TEST: "One-time test of the DOGEAR watchdog alert channel. Confirm it arrived, then close this issue.",
 });
 
-export function buildAlert({ check, target, owner, repo }, { code, week, runIds, observedDate, attempt }) {
+// Why a missing daily start is urgent (production, Tuesday to Sunday).
+export const MISSING_START_REASONS = Object.freeze({
+  "host-unreadable": "The public manifest could not be read or is not valid.",
+  "stale-week": "The public manifest is behind the expected Manila week.",
+  "ahead-of-week": "The public manifest is ahead of the expected Manila week.",
+  "issue-not-verified": "The issue named by the public manifest is not served with its recorded SHA-256.",
+  "consecutive-missing": "No scheduled promote run was created on the previous Manila date either.",
+  "other-urgent-evidence": "The same check found other evidence requiring attention.",
+});
+
+export function buildAlert({ check, target, owner, repo }, { code, week, runIds, observedDate, attempt, reason }) {
   if (!Object.hasOwn(MESSAGES, code)) throw new Error(`dogear-scheduler: unknown alert code ${code}`);
   const links = runIds.filter((id) => Number.isSafeInteger(id))
     .map((id) => `https://github.com/${owner}/${repo}/actions/runs/${id}${attempt === 1 ? "/attempts/1" : ""}`);
@@ -36,6 +46,7 @@ export function buildAlert({ check, target, owner, repo }, { code, week, runIds,
   const dates = dropped ? [`Observed Manila date: ${observedDate}`, `Issue week: ${week}`] : [`Week: ${week}`];
   const subjectDate = dropped ? `${observedDate} (issue week ${week})` : week;
   const lines = [`Check: ${check}`, `Target: ${target}`, ...dates, `Code: ${code}`, "", MESSAGES[code],
+    ...(dropped && Object.hasOwn(MISSING_START_REASONS, reason) ? [MISSING_START_REASONS[reason]] : []),
     ...(links.length ? ["", ...links] : [])];
   return { subject: `DOGEAR watchdog: ${code} ${subjectDate}`, text: lines.join("\n") + "\n" };
 }

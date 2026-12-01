@@ -7,7 +7,7 @@ import worker, { CHECKS, DECLARED_CRONS, runCheck } from "../src/index.js";
 import { friday, monday, daily } from "../src/checks.js";
 import { CannotRead, MAX_JSON_BYTES, allowedPath, createClient, parseResult, runState, runTarget } from "../src/github.js";
 import { HOSTS, readServed } from "../src/served.js";
-import { MESSAGES, buildAlert, sendAlert } from "../src/alert.js";
+import { MESSAGES, MISSING_START_REASONS, buildAlert, sendAlert } from "../src/alert.js";
 import { ALERT_ASSIGNEE, DeliveryError, appJwt, createAlertIssue } from "../src/notify.js";
 import { main as alertTestMain } from "../../../tools/watchdog_alert_test.mjs";
 import { currentMonday, fridayStart, mondayRollover, nextMonday, dayStart } from "../src/time.js";
@@ -469,7 +469,7 @@ test("a stalled or oversized manifest or issue is not served, within the deadlin
   r = await within(50, readServed("production", { fetchImpl: stallIssue, timeoutMs: 50 }));
   assert.ok(r.elapsed < 2000);
   assert.deepEqual(await readServed("production", { fetchImpl: stallIssue, timeoutMs: 50 }),
-    { readable: true, week: "2026-10-19", issueServed: false });
+    { readable: true, week: "2026-10-19", issueServed: false, issueSha256: issue.manifest.issueSha256 });
   const huge = async () => new Response(new Uint8Array(70 * 1024));
   assert.equal((await readServed("production", { fetchImpl: huge })).readable, false);
 });
@@ -630,7 +630,7 @@ test("served: the manifest must name its own week and hash; the issue must hash 
     ? new Response(JSON.stringify(manifest), { status })
     : new Response(bytes, { status: bytes ? 200 : 404 }));
   assert.deepEqual(await readServed("production", { fetchImpl: serve(issue.manifest, issue.bytes) }),
-    { readable: true, week: "2026-10-19", issueServed: true });
+    { readable: true, week: "2026-10-19", issueServed: true, issueSha256: issue.manifest.issueSha256 });
   const otherWeek = { ...issue.manifest, week: { start: "2026-10-26" } };
   assert.equal((await readServed("production", { fetchImpl: serve(otherWeek, issue.bytes) })).readable, false);
   const otherSha = { ...issue.manifest, issueSha256: "0".repeat(64) };
@@ -750,17 +750,26 @@ test("Nov 23 publication verifies and Tuesday missing start identifies both date
     manifest: issue.manifest, issueBytes: issue.bytes, lastCommit: "2026-11-19T00:00:00Z" });
   assert.deepEqual((await invoke("0 4 * * MON", at("2026-11-23T04:00:00Z"), world)).codes, []);
 
+  // Issue #8 (24 Nov): Monday had a scheduled start and the Monday issue is served with its
+  // hash, so Tuesday's missing start is an isolated late catch-up: a log warning, no issue.
   const tuesday = await invoke("0 8 * * *", at("2026-11-24T08:00:50.073Z"), world);
-  assert.deepEqual(tuesday.codes, ["SCHEDULE_DROPPED"]);
-  assert.equal(tuesday.sent[0].subject, "DOGEAR watchdog: SCHEDULE_DROPPED 2026-11-24 (issue week 2026-11-23)");
-  assert.equal(tuesday.sent[0].text, [
+  assert.deepEqual(tuesday.codes, []);
+  const warning = tuesday.logged.map((l) => JSON.parse(l)).find((l) => l.code === "SCHEDULE_DROPPED");
+  assert.deepEqual([warning.observedDate, warning.issueWeek, warning.deadline, warning.verifiedSha256],
+    ["2026-11-24", "2026-11-23", "2026-11-24T08:00:00.000Z", issue.manifest.issueSha256]);
+  // Without the Monday start the same Tuesday is a consecutive miss: urgent, both dates named.
+  const alone = fakeWorld({ promoteRuns: [], manifest: issue.manifest, issueBytes: issue.bytes, lastCommit: "2026-11-19T00:00:00Z" });
+  const urgent = await invoke("0 8 * * *", at("2026-11-24T08:00:50.073Z"), alone);
+  assert.deepEqual(urgent.codes, ["SCHEDULE_DROPPED"]);
+  assert.equal(urgent.sent[0].subject, "DOGEAR watchdog: SCHEDULE_DROPPED 2026-11-24 (issue week 2026-11-23)");
+  assert.equal(urgent.sent[0].text, [
     "Check: daily", "Target: production", "Observed Manila date: 2026-11-24", "Issue week: 2026-11-23",
-    "Code: SCHEDULE_DROPPED", "", MESSAGES.SCHEDULE_DROPPED, "",
+    "Code: SCHEDULE_DROPPED", "", MESSAGES.SCHEDULE_DROPPED, MISSING_START_REASONS["consecutive-missing"], "",
   ].join("\n"));
-  assert.deepEqual(JSON.parse(tuesday.logged[0]).findings,
-    [{ code: "SCHEDULE_DROPPED", week: "2026-11-23", runIds: [], observedDate: "2026-11-24" }]);
+  assert.deepEqual(urgent.logged.map((l) => JSON.parse(l)).find((l) => l.msg === "check done").findings,
+    [{ code: "SCHEDULE_DROPPED", week: "2026-11-23", runIds: [], observedDate: "2026-11-24", reason: "consecutive-missing" }]);
   const query = world.requests.map(({ url }) => new URL(url)).filter((u) => u.pathname.endsWith("/dogear-promote.yml/runs")).at(-1);
-  assert.equal(query.searchParams.get("created"), ">=2026-11-23T16:00:00Z");
+  assert.equal(query.searchParams.get("created"), ">=2026-11-22T16:00:00Z", "from the previous Manila midnight");
   assert.equal(query.searchParams.get("event"), "schedule");
   assert.equal(query.searchParams.get("branch"), "main");
 });
@@ -923,7 +932,7 @@ test("alerts and logs are public-safe: fixed templates, no planted text from Git
       assert.match(m.subject, /^DOGEAR watchdog: [A-Z_]+ \d{4}-\d{2}-\d{2}( \(issue week \d{4}-\d{2}-\d{2}\))?$/);
       for (const line of m.text.split("\n").filter(Boolean)) {
         assert.ok(/^(Check|Target|Week|Code|Observed Manila date|Issue week): [a-z0-9_ -]+$/i.test(line)
-          || Object.values(MESSAGES).includes(line)
+          || Object.values(MESSAGES).includes(line) || Object.values(MISSING_START_REASONS).includes(line)
           || /^https:\/\/github\.com\/archievalmariano\/dogear\/actions\/runs\/\d+(\/attempts\/1)?$/.test(line), line);
       }
     }

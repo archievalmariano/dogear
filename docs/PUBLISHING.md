@@ -387,6 +387,19 @@ no request method (tested). **Inert** until `WATCH_ENABLED` is `"true"` (a revie
   change the first attempt's outcome. Among eligible runs, the newest still supplies the
   promote outcome. Stage and promote must be `active` (`WORKFLOW_DISABLED`), and
   `main`'s last commit must be under 50 days old (`INACTIVITY_SOON`).
+- **Isolated late catch-up (Tuesday–Sunday, production):** a missing start opens no
+  issue only if all of these hold, in which case the Worker logs a structured warning
+  (observed date, issue week, deadline, verified SHA-256) and the late arrival is
+  reconciled manually:
+  - the previous Manila date had a scheduled start;
+  - it is the check's only finding;
+  - production serves the expected issue week with bytes matching the published
+    SHA-256 (one re-read on failure).
+
+  Otherwise `SCHEDULE_DROPPED` stays urgent with its reason: publication stale, ahead,
+  unreadable or not verified; no scheduled start on the previous date either; or other
+  evidence in the same check. Monday daily checks and the staging target are never
+  downgraded. A manual dispatch is not a scheduled start.
 - **Its own failures:** `WATCHDOG_CANNOT_READ` (GitHub unreadable, rate-limited, a result
   line missing), `WATCHDOG_ERROR` (then the invocation fails).
 - **Alerts:** one **issue per finding** in the private repository

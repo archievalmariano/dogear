@@ -8,7 +8,7 @@ import { CannotRead, createClient } from "./github.js";
 import { readServed } from "./served.js";
 import { daily, friday, monday, scheduledPromotesToday } from "./checks.js";
 import { buildAlert, sendAlert } from "./alert.js";
-import { currentMonday, dayStart, fridayStart, mondayRollover } from "./time.js";
+import { currentMonday, dayStart, fridayStart, manilaDate, manilaTime, manilaWeekday, mondayRollover, DAY_MS } from "./time.js";
 
 // Cron (UTC) -> check. Manila = UTC+8. Weekdays are named: Cloudflare numbers them
 // 1 = Sunday to 7 = Saturday, unlike Unix and GitHub Actions (0 = Sunday).
@@ -65,14 +65,20 @@ async function runsSince(client, workflow, since, event) {
 }
 
 async function dailyPromoteEvidence(client, now) {
-  const body = await listRuns(client, "dogear-promote.yml", dayStart(now), "schedule");
+  // From the previous Manila midnight: only today's runs are judged; the previous date's
+  // scheduled runs only show whether that date had a start (isolated vs consecutive misses).
+  const previousMidnight = new Date(dayStart(now).getTime() - DAY_MS);
+  const body = await listRuns(client, "dogear-promote.yml", previousMidnight, "schedule");
   if (body.total_count > body.workflow_runs.length || body.workflow_runs.some((r) =>
     !r || typeof r.event !== "string" || typeof r.head_branch !== "string"
       || typeof r.created_at !== "string" || !Number.isFinite(Date.parse(r.created_at))
       || !Number.isSafeInteger(r.id) || r.id < 1)) {
     throw new CannotRead("incomplete or malformed promote run list");
   }
-  const runs = scheduledPromotesToday(body.workflow_runs.map(pickRun), now);
+  const listed = body.workflow_runs.map(pickRun);
+  const runs = scheduledPromotesToday(listed, now);
+  const previousDateHadStart = listed.some((r) => r.event === "schedule" && r.head_branch === "main"
+    && Date.parse(r.created_at) >= previousMidnight.getTime() && Date.parse(r.created_at) < dayStart(now).getTime());
   const jobsById = {}, firstAttemptsById = {};
   for (const run of runs) {
     const path = `actions/runs/${run.id}/attempts/1`;
@@ -92,7 +98,48 @@ async function dailyPromoteEvidence(client, now) {
       jobsById[run.id] = null;
     }
   }
-  return { runs, jobsById, firstAttemptsById };
+  return { runs, jobsById, firstAttemptsById, previousDateHadStart };
+}
+
+// Why a missing daily start stays urgent (production, Tuesday to Sunday).
+function publicationReason(served, week) {
+  if (!served.readable) return "host-unreadable";
+  if (served.week < week) return "stale-week";
+  if (served.week > week) return "ahead-of-week";
+  return served.issueServed ? null : "issue-not-verified";
+}
+
+// The one narrow rule: on a Tuesday-Sunday production check, a missing scheduled start is
+// not urgent when it is isolated (the previous Manila date had a scheduled start), it is
+// the only finding, and production verifiably serves the expected week with issue bytes
+// that match the published SHA-256. It is then a structured warning in the Worker logs and
+// no issue is created; late arrivals are reconciled manually. Everything else stays urgent.
+async function classifyMissingStart(findings, { previousDateHadStart, now, target, fetchImpl }) {
+  const missing = findings.find((f) => f.code === "SCHEDULE_DROPPED");
+  if (!missing || target !== "production" || manilaWeekday(now) === 1) return findings;
+  if (findings.length > 1) {
+    missing.reason = "other-urgent-evidence";
+    return findings;
+  }
+  if (!previousDateHadStart) {
+    missing.reason = "consecutive-missing";
+    return findings;
+  }
+  let served = await readServed(target, { fetchImpl });
+  let reason = publicationReason(served, missing.week);
+  if (reason) { // one more read for a transient host error
+    served = await readServed(target, { fetchImpl });
+    reason = publicationReason(served, missing.week);
+  }
+  if (reason) {
+    missing.reason = reason;
+    return findings;
+  }
+  log({ level: "warn", msg: "daily missing start: isolated, publication verified; no issue created",
+    code: "SCHEDULE_DROPPED", target, observedDate: missing.observedDate, issueWeek: missing.week,
+    deadline: manilaTime(manilaDate(now), 16).toISOString(), servedWeek: served.week, verifiedSha256: served.issueSha256,
+    previousDateHadStart: true, action: "reconcile the late arrival manually" });
+  return [];
 }
 
 export async function runCheck({ check, final }, client, now, target, fetchImpl = fetch) {
@@ -126,7 +173,8 @@ export async function runCheck({ check, final }, client, now, target, fetchImpl 
   const commits = await client.getJson("commits?sha=main&per_page=1");
   const lastCommitDate = Array.isArray(commits) && commits[0] && commits[0].commit && commits[0].commit.committer
     ? commits[0].commit.committer.date : null;
-  return daily({ workflows, ...promote, lastCommitDate, now, target });
+  const findings = daily({ workflows, ...promote, lastCommitDate, now, target });
+  return classifyMissingStart(findings, { previousDateHadStart: promote.previousDateHadStart, now, target, fetchImpl });
 }
 
 export default {
@@ -154,7 +202,7 @@ export default {
       findings = [{ code: failure ? "WATCHDOG_ERROR" : "WATCHDOG_CANNOT_READ", week: currentMonday(now), runIds: [] }];
     }
     log({ level: findings.length ? "warn" : "info", msg: "check done", check: plan.check, final: plan.final, target,
-      findings: findings.map(({ code, week, runIds, observedDate, attempt }) => ({ code, week, runIds, observedDate, attempt })) });
+      findings: findings.map(({ code, week, runIds, observedDate, attempt, reason }) => ({ code, week, runIds, observedDate, attempt, reason })) });
     let sendError = null;
     for (const f of findings) {
       try {

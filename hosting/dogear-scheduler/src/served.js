@@ -27,7 +27,7 @@ export async function sha256Hex(bytes) {
   return [...digest].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// { readable, week, issueServed } for the target's host. readable is false when the
+// { readable, week, issueServed, issueSha256 } for the target's host. readable is false when the
 // manifest cannot be fetched or is not a valid manifest (its issue path must match
 // its own week and hash, as the registry writes it).
 export async function readServed(target, { fetchImpl = fetch, timeoutMs = 10000 } = {}) {
@@ -49,5 +49,5 @@ export async function readServed(target, { fetchImpl = fetch, timeoutMs = 10000 
   }
   const issue = await getBytes(`${host}/${m.issuePath}`, fetchImpl, timeoutMs, MAX_ISSUE_BYTES);
   const issueServed = issue.status === 200 && (await sha256Hex(issue.bytes)) === m.issueSha256;
-  return { readable: true, week, issueServed };
+  return { readable: true, week, issueServed, issueSha256: m.issueSha256 };
 }
