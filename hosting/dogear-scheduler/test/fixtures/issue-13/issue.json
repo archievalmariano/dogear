@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 2,
+  "issueId": "dogear-2026-11-30",
+  "preview": false,
+  "label": "DOGEAR",
+  "strapline": "a limited weekly reading digest",
+  "rangeStart": "2026-11-30",
+  "rangeEnd": "2026-12-06",
+  "dateline": "30 NOVEMBER – 6 DECEMBER 2026",
+  "datelineShort": "30 NOV – 6 DEC 2026",
+  "nextIssue": "Monday 7 December 2026",
+  "editionUrl": "https://dogear.archievalmariano.com/2026-11-30/",
+  "generatedAt": "2026-11-27T19:59:50+08:00",
+  "datasetSha256": "ef7e335470d9c7262b067938de2564cbc725dea467095b6d555da24f8976e0f9",
+  "entries": [
+    {
+      "id": "birth-mark-twain",
+      "role": "featured",
+      "date": "2026-11-30",
+      "dateLabel": "30 Nov",
+      "kicker": "BORN 1835",
+      "contentsLabel": "BORN",
+      "title": "Mark Twain",
+      "headline": "Mark Twain is born in Missouri",
+      "body": "Samuel Clemens was born in Florida, Missouri, on 30 November 1835, and grew up in Hannibal on the Mississippi, the river town behind Tom Sawyer and Huckleberry Finn. He took the pen name Mark Twain, a riverboat call for two fathoms of water, in 1863.",
+      "secondPage": false,
+      "cta": {
+        "label": "READ ONLINE",
+        "title": "Adventures of Huckleberry Finn",
+        "author": "Mark Twain",
+        "edition": null,
+        "match": "mentioned_work",
+        "representative": false,
+        "note": "Free on Project Gutenberg",
+        "url": "https://www.gutenberg.org/ebooks/76"
+      }
+    },
+    {
+      "id": "birth-jonathan-swift",
+      "role": "standard",
+      "date": "2026-11-30",
+      "dateLabel": "30 Nov",
+      "kicker": "BORN 1667",
+      "contentsLabel": "BORN",
+      "title": "Jonathan Swift",
+      "headline": "Jonathan Swift is born in Dublin",
+      "body": "Jonathan Swift was born in Dublin on 30 November 1667. Dean of St Patrick’s Cathedral for more than thirty years, he wrote the sharpest satire of his age: Gulliver’s Travels (1726), and A Modest Proposal (1729), which suggests that the Irish poor sell their children as food.",
+      "secondPage": false,
+      "cta": {
+        "label": "READ ONLINE",
+        "title": "Gulliver’s Travels",
+        "author": "Jonathan Swift",
+        "edition": null,
+        "match": "mentioned_work",
+        "representative": false,
+        "note": "Free on Project Gutenberg",
+        "url": "https://www.gutenberg.org/ebooks/829"
+      }
+    },
+    {
+      "id": "birth-lualhati-bautista",
+      "role": "standard",
+      "date": "2026-12-02",
+      "dateLabel": "2 Dec",
+      "kicker": "BORN 1945",
+      "contentsLabel": "BORN",
+      "title": "Lualhati Bautista",
+      "headline": "Lualhati Bautista is born in Tondo",
+      "body": "Lualhati Bautista, whose novels in Filipino put women at the centre of the martial-law years, was born in Tondo, Manila, on 2 December 1945. Dekada ’70 (1983) follows a mother watching her sons drawn into the politics of the 1970s; it and Bata, Bata... Pa’no Ka Ginawa? both became films.",
+      "secondPage": false,
+      "cta": null
+    },
+    {
+      "id": "birth-f-sionil-jose",
+      "role": "standard",
+      "date": "2026-12-03",
+      "dateLabel": "3 Dec",
+      "kicker": "BORN 1924",
+      "contentsLabel": "BORN",
+      "title": "F. Sionil José",
+      "headline": "F. Sionil José is born in Rosales",
+      "body": "F. Sionil José was born in Rosales, Pangasinan, on 3 December 1924, and named his best-known work after the town: the Rosales saga, five novels following a family through Philippine history. One of the most widely read Filipino writers in English, he was named National Artist for Literature in 2001.",
+      "secondPage": false,
+      "cta": null
+    }
+  ]
+}

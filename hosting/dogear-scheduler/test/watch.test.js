@@ -7,7 +7,7 @@ import worker, { CHECKS, DECLARED_CRONS, runCheck } from "../src/index.js";
 import { friday, monday, daily } from "../src/checks.js";
 import { CannotRead, MAX_JSON_BYTES, allowedPath, createClient, parseResult, runState, runTarget } from "../src/github.js";
 import { HOSTS, readServed } from "../src/served.js";
-import { MESSAGES, buildAlert, sendAlert } from "../src/alert.js";
+import { MESSAGES, MISSING_START_REASONS, buildAlert, sendAlert } from "../src/alert.js";
 import { ALERT_ASSIGNEE, DeliveryError, appJwt, createAlertIssue } from "../src/notify.js";
 import { main as alertTestMain } from "../../../tools/watchdog_alert_test.mjs";
 import { currentMonday, fridayStart, mondayRollover, nextMonday, dayStart } from "../src/time.js";
@@ -171,13 +171,15 @@ test("notify.js, the only non-GET module, reaches exactly two endpoints and noth
   assert.ok(!/repos\/archievalmariano\/dogear[^-]/.test(notify), "never the dogear repository");
 });
 
-test("the client reaches only the five allowlisted path shapes", () => {
+test("the client reaches only the allowlisted path shapes", () => {
   for (const ok of ["actions/workflows/dogear-stage.yml", "actions/workflows/dogear-promote.yml",
     "actions/workflows/dogear-promote.yml/runs?branch=main&created=%3E%3D2026-10-18T22%3A00%3A00Z&per_page=30",
-    "actions/runs/123/jobs?per_page=50", "actions/jobs/9/logs", "commits?sha=main&per_page=1"]) {
+    "actions/runs/123/jobs?per_page=50", "actions/runs/123/attempts/1", "actions/runs/123/attempts/1/jobs?per_page=50",
+    "actions/jobs/9/logs", "commits?sha=main&per_page=1"]) {
     assert.ok(allowedPath(ok), ok);
   }
   for (const bad of ["actions/workflows/dogear-promote.yml/dispatches", "actions/runs/1/rerun", "actions/runs/1/cancel",
+    "actions/runs/1/attempts/2", "actions/runs/1/attempts/1/rerun", "actions/runs/1/attempts/1/jobs?filter=all",
     "actions/workflows/dogear-operate.yml", "actions/variables", "environments", "contents/x", "commits?sha=x&per_page=1",
     "../../orgs", "actions/runs/1/pending_deployments", "actions/workflows/dogear-stage.yml/runs?x=1;y"]) {
     assert.equal(allowedPath(bad), false, bad);
@@ -229,7 +231,7 @@ function adhoc(next, alerts) {
 }
 
 function fakeWorld({ stageRuns = [], promoteRuns = [], jobsById = {}, logs = {}, workflows = {}, lastCommit,
-  manifest, issueBytes, status = {}, host = "production", alerts = {} } = {}) {
+  manifest, issueBytes, status = {}, firstAttemptsById = {}, firstJobsById = {}, host = "production", alerts = {} } = {}) {
   const requests = [];
   const respond = (body, code = 200, headers = {}) => new Response(typeof body === "string" ? body : JSON.stringify(body),
     { status: code, headers });
@@ -251,6 +253,14 @@ function fakeWorld({ stageRuns = [], promoteRuns = [], jobsById = {}, logs = {},
         const list = (m[1] === "dogear-stage" ? stageRuns : promoteRuns)
           .filter((r) => Date.parse(r.created_at) >= since && (!q.get("event") || r.event === q.get("event")));
         return respond({ total_count: list.length, workflow_runs: list.map(decorate) });
+      }
+      if ((m = path.match(/^actions\/runs\/(\d+)\/attempts\/1$/))) {
+        return respond(firstAttemptsById[m[1]] ?? {}, m[1] in firstAttemptsById ? 200 : 404);
+      }
+      if ((m = path.match(/^actions\/runs\/(\d+)\/attempts\/1\/jobs\?/))) {
+        const listed = promoteRuns.find((r) => r.id === Number(m[1]));
+        const list = listed?.run_attempt === 1 ? jobsById[m[1]] : firstJobsById[m[1]];
+        return respond({ jobs: list ?? [] });
       }
       if ((m = path.match(/^actions\/runs\/(\d+)\/jobs/))) {
         return respond({ jobs: (jobsById[m[1]] || []).map((j) => ({ ...j, steps: [{ name: SENTINELS[3] }] })) });
@@ -459,7 +469,7 @@ test("a stalled or oversized manifest or issue is not served, within the deadlin
   r = await within(50, readServed("production", { fetchImpl: stallIssue, timeoutMs: 50 }));
   assert.ok(r.elapsed < 2000);
   assert.deepEqual(await readServed("production", { fetchImpl: stallIssue, timeoutMs: 50 }),
-    { readable: true, week: "2026-10-19", issueServed: false });
+    { readable: true, week: "2026-10-19", issueServed: false, issueSha256: issue.manifest.issueSha256 });
   const huge = async () => new Response(new Uint8Array(70 * 1024));
   assert.equal((await readServed("production", { fetchImpl: huge })).readable, false);
 });
@@ -620,7 +630,7 @@ test("served: the manifest must name its own week and hash; the issue must hash 
     ? new Response(JSON.stringify(manifest), { status })
     : new Response(bytes, { status: bytes ? 200 : 404 }));
   assert.deepEqual(await readServed("production", { fetchImpl: serve(issue.manifest, issue.bytes) }),
-    { readable: true, week: "2026-10-19", issueServed: true });
+    { readable: true, week: "2026-10-19", issueServed: true, issueSha256: issue.manifest.issueSha256 });
   const otherWeek = { ...issue.manifest, week: { start: "2026-10-26" } };
   assert.equal((await readServed("production", { fetchImpl: serve(otherWeek, issue.bytes) })).readable, false);
   const otherSha = { ...issue.manifest, issueSha256: "0".repeat(64) };
@@ -724,13 +734,140 @@ test("daily: emergency stop, disabled workflows, wrong target, inactivity", asyn
   assert.deepEqual((await invoke("0 8 * * *", TUE_DAILY, dailyCase({ runs: [TUE_RUN],
     workflows: { "dogear-stage.yml": "disabled_manually" } }))).codes, ["WORKFLOW_DISABLED"]);
   assert.deepEqual((await invoke("0 8 * * *", TUE_DAILY, dailyCase({ runs: [{ ...TUE_RUN, target: "staging" }] }))).codes,
-    ["SCHEDULE_DROPPED", "WRONG_TARGET"]);
+    ["WRONG_TARGET"]);
   assert.deepEqual((await invoke("0 8 * * *", TUE_DAILY, dailyCase({ runs: [TUE_RUN,
     { created: "2026-10-20T01:00:00Z", target: "staging" }] }))).codes, ["WRONG_TARGET"]);
   assert.deepEqual((await invoke("0 8 * * *", TUE_DAILY, dailyCase({ runs: [TUE_RUN], lastCommit: "2026-08-30T00:00:00Z" }))).codes,
     ["INACTIVITY_SOON"]); // 51 days
   assert.deepEqual((await invoke("0 8 * * *", TUE_DAILY, dailyCase({ runs: [TUE_RUN], lastCommit: "2026-09-01T00:00:00Z" }))).codes,
     []); // 49 days
+});
+
+test("Nov 23 publication verifies and Tuesday missing start identifies both dates", async () => {
+  const promoted = { ...run({ created: "2026-11-23T00:25:18Z" }), id: 45088671091 };
+  const issue = servedIssue("2026-11-23");
+  const world = fakeWorld({ promoteRuns: [promoted], jobsById: { [promoted.id]: jobs("promote") },
+    manifest: issue.manifest, issueBytes: issue.bytes, lastCommit: "2026-11-19T00:00:00Z" });
+  assert.deepEqual((await invoke("0 4 * * MON", at("2026-11-23T04:00:00Z"), world)).codes, []);
+
+  // Issue #8 (24 Nov): Monday had a scheduled start and the Monday issue is served with its
+  // hash, so Tuesday's missing start is an isolated late catch-up: a log warning, no issue.
+  const tuesday = await invoke("0 8 * * *", at("2026-11-24T08:00:50.073Z"), world);
+  assert.deepEqual(tuesday.codes, []);
+  const warning = tuesday.logged.map((l) => JSON.parse(l)).find((l) => l.code === "SCHEDULE_DROPPED");
+  assert.deepEqual([warning.observedDate, warning.issueWeek, warning.deadline, warning.verifiedSha256],
+    ["2026-11-24", "2026-11-23", "2026-11-24T08:00:00.000Z", issue.manifest.issueSha256]);
+  // Without the Monday start the same Tuesday is a consecutive miss: urgent, both dates named.
+  const alone = fakeWorld({ promoteRuns: [], manifest: issue.manifest, issueBytes: issue.bytes, lastCommit: "2026-11-19T00:00:00Z" });
+  const urgent = await invoke("0 8 * * *", at("2026-11-24T08:00:50.073Z"), alone);
+  assert.deepEqual(urgent.codes, ["SCHEDULE_DROPPED"]);
+  assert.equal(urgent.sent[0].subject, "DOGEAR watchdog: SCHEDULE_DROPPED 2026-11-24 (issue week 2026-11-23)");
+  assert.equal(urgent.sent[0].text, [
+    "Check: daily", "Target: production", "Observed Manila date: 2026-11-24", "Issue week: 2026-11-23",
+    "Code: SCHEDULE_DROPPED", "", MESSAGES.SCHEDULE_DROPPED, MISSING_START_REASONS["consecutive-missing"], "",
+  ].join("\n"));
+  assert.deepEqual(urgent.logged.map((l) => JSON.parse(l)).find((l) => l.msg === "check done").findings,
+    [{ code: "SCHEDULE_DROPPED", week: "2026-11-23", runIds: [], observedDate: "2026-11-24", reason: "consecutive-missing" }]);
+  const query = world.requests.map(({ url }) => new URL(url)).filter((u) => u.pathname.endsWith("/dogear-promote.yml/runs")).at(-1);
+  assert.equal(query.searchParams.get("created"), ">=2026-11-22T16:00:00Z", "from the previous Manila midnight");
+  assert.equal(query.searchParams.get("event"), "schedule");
+  assert.equal(query.searchParams.get("branch"), "main");
+});
+
+test("daily initiation: Manila midnight and 16:00 are inclusive and manual dispatch is excluded", async () => {
+  // readsJobs: today's runs, and the previous date's runs created after its 16:00 deadline
+  // (judged by their first attempt at this check), are read; nothing else is.
+  for (const [stamp, event, branch, expected, readsJobs = expected.length === 0] of [
+    ["2026-11-23T15:59:59.999Z", "schedule", "main", ["SCHEDULE_DROPPED"], true],
+    ["2026-11-23T16:00:00Z", "schedule", "main", []],
+    ["2026-11-24T07:59:59.999Z", "schedule", "main", []],
+    ["2026-11-24T08:00:00Z", "schedule", "main", []],
+    ["2026-11-24T08:00:00.001Z", "schedule", "main", ["SCHEDULE_DROPPED"]],
+    ["2026-11-24T06:00:00Z", "workflow_dispatch", "main", ["SCHEDULE_DROPPED"]],
+    ["2026-11-24T06:00:00Z", "schedule", "topic", ["SCHEDULE_DROPPED"]],
+  ]) {
+    const promote = run({ created: stamp, event, branch });
+    const world = fakeWorld({ promoteRuns: [promote], jobsById: { [promote.id]: jobs("promote") },
+      lastCommit: "2026-11-19T00:00:00Z" });
+    const out = await invoke("0 8 * * *", at("2026-11-24T08:00:00Z"), world);
+    assert.deepEqual(out.codes, expected, stamp);
+    assert.equal(world.requests.some(({ url }) => url.includes("/jobs?")), readsJobs, stamp);
+  }
+});
+
+test("daily uses the first attempt while Monday can accept the recovered publication", async () => {
+  const issue = servedIssue("2026-10-19");
+  for (const [original, latest, expected] of [
+    ["failure", "success", ["PROMOTE_RUN_FAILED"]],
+    ["success", "failure", []],
+    ["success", "success", []],
+  ]) {
+    const promote = run({ attempt: 2, conclusion: latest, created: MON_RUN.created });
+    const jobsById = { [promote.id]: jobs("promote", { publish: latest }) };
+    const first = { ...promote, run_attempt: 1, conclusion: original };
+    const fixtures = { promoteRuns: [promote], jobsById, manifest: issue.manifest, issueBytes: issue.bytes,
+      lastCommit: "2026-10-15T00:00:00Z", firstAttemptsById: { [promote.id]: first },
+      firstJobsById: { [promote.id]: jobs("promote", { publish: original }) } };
+    const world = fakeWorld(fixtures);
+    const out = await invoke("0 8 * * *", at("2026-10-19T08:00:00Z"), world);
+    assert.deepEqual(out.codes, expected);
+    const reads = world.requests.filter(({ url }) => url.includes(`/actions/runs/${promote.id}/`));
+    assert.deepEqual(reads.map(({ url }) => new URL(url).pathname.split(`/${promote.id}/`)[1]), ["attempts/1", "attempts/1/jobs"]);
+    assert.ok(reads.every(({ init }) => init.method === undefined));
+    if (original === "failure") {
+      assert.match(out.sent[0].text, /The first attempt/);
+      assert.ok(out.sent[0].text.includes(`/actions/runs/${promote.id}/attempts/1`));
+      assert.equal(JSON.parse(out.logged[0]).findings[0].attempt, 1);
+      const mondayWorld = fakeWorld(fixtures);
+      assert.deepEqual((await invoke("0 4 * * MON", MON_FINAL, mondayWorld)).codes, []);
+      assert.ok(mondayWorld.requests.some(({ url }) => url.includes(`/actions/runs/${promote.id}/jobs?`)));
+      assert.ok(mondayWorld.requests.some(({ url }) => url.endsWith("/current.json")));
+    }
+  }
+});
+
+test("a scheduled start has one follow-up classification when attempt evidence is incomplete", async () => {
+  const promote = run({ created: TUE_RUN.created });
+  const rerun = { ...promote, run_attempt: 2 };
+  const path = `actions/runs/${promote.id}/attempts/1`;
+  const known = jobs("promote");
+  const validFirst = { ...promote, conclusion: "failure" };
+  for (const [spec, expected] of [
+    [{ jobsById: { [promote.id]: [] } }, "WATCHDOG_CANNOT_READ"],
+    [{ jobsById: { [promote.id]: [null] } }, "WATCHDOG_CANNOT_READ"],
+    [{ jobsById: { [promote.id]: known.map((j) => j.name.endsWith("/ editorial-gate") ? { ...j, status: "unknown" } : j) } },
+      "WATCHDOG_CANNOT_READ"],
+    [{ jobsById: { [promote.id]: known }, status: { [`${path}/jobs`]: 503 } }, "WATCHDOG_CANNOT_READ"],
+    [{ jobsById: { [promote.id]: known.filter((j) => j.name !== "promote / publish") } }, "WATCHDOG_CANNOT_READ"],
+    [{ jobsById: { [promote.id]: jobs("promote", { route: "failure", gate: "skipped" }) } }, "WATCHDOG_CANNOT_READ"],
+    [{ promoteRuns: [{ ...promote, conclusion: "failure" }],
+      jobsById: { [promote.id]: jobs("promote", { route: "failure", publish: "skipped" }) } }, "PROMOTE_RUN_FAILED"],
+    [{ jobsById: { [promote.id]: jobs("promote", { target: "staging" }) } }, "WRONG_TARGET"],
+    [{ promoteRuns: [{ ...promote, status: "queued", conclusion: null }] }, "PROMOTE_RUN_PENDING"],
+    [{ promoteRuns: [rerun], jobsById: { [promote.id]: known } }, "WATCHDOG_CANNOT_READ"],
+    [{ promoteRuns: [rerun], firstAttemptsById: { [promote.id]: { ...validFirst, run_attempt: 2 } } }, "WATCHDOG_CANNOT_READ"],
+    [{ promoteRuns: [rerun], firstAttemptsById: { [promote.id]: { ...validFirst, id: promote.id + 1 } } }, "WATCHDOG_CANNOT_READ"],
+    [{ promoteRuns: [rerun], firstAttemptsById: { [promote.id]: validFirst },
+      status: { [`${path}/jobs`]: 404 } }, "WATCHDOG_CANNOT_READ"],
+  ]) {
+    const world = fakeWorld({ promoteRuns: [promote], lastCommit: "2026-10-15T00:00:00Z", ...spec });
+    const outcome = await invoke("0 8 * * *", TUE_DAILY, world);
+    assert.deepEqual(outcome.codes, [expected]);
+    assert.ok(outcome.sent[0].text.includes(`/actions/runs/${promote.id}/attempts/1`));
+    assert.equal(outcome.error, null);
+  }
+});
+
+test("daily distinguishes an unreadable run list from an empty one", async () => {
+  for (const body of [{ total_count: 33, workflow_runs: [] }, { workflow_runs: [null] },
+    { workflow_runs: [{ ...run({ created: TUE_RUN.created }), created_at: null }] }]) {
+    const world = adhoc(async (url) => Response.json(String(url).includes("/runs?") ? body : { state: "active" }));
+    const outcome = await invoke("0 8 * * *", TUE_DAILY, world);
+    assert.deepEqual(outcome.codes, ["WATCHDOG_CANNOT_READ"]);
+    assert.equal(outcome.error, null);
+  }
+  const stageDisabled = dailyCase({ workflows: { "dogear-stage.yml": "disabled_manually" } });
+  assert.deepEqual((await invoke("0 8 * * *", TUE_DAILY, stageDisabled)).codes, ["SCHEDULE_DROPPED", "WORKFLOW_DISABLED"]);
 });
 
 // ---- inert, failures, liveness ----------------------------------------------------------------
@@ -761,7 +898,7 @@ test("fail loud: unreadable GitHub, a missing token, an error, an alert that can
   assert.deepEqual((await invoke("0 8 * * *", TUE_DAILY, timeout)).codes, ["WATCHDOG_CANNOT_READ"]);
   assert.deepEqual((await invoke("0 12 * * FRI", FRI_FINAL, fridayWorld(), { GITHUB_READ_TOKEN: "" })).codes,
     ["WATCHDOG_CANNOT_READ"]);
-  const crashed = await invoke("0 8 * * *", TUE_DAILY, adhoc(async (u) => (String(u).includes("/jobs")
+  const crashed = await invoke("0 4 * * MON", MON_FINAL, adhoc(async (u) => (String(u).includes("/jobs")
     ? new Response(JSON.stringify({ jobs: [null] }))
     : new Response(JSON.stringify({ workflow_runs: [{ id: 1, created_at: null }] })))));
   assert.deepEqual(crashed.codes, ["WATCHDOG_ERROR"]);
@@ -783,6 +920,7 @@ test("fail loud: unreadable GitHub, a missing token, an error, an alert that can
 test("alerts and logs are public-safe: fixed templates, no planted text from GitHub or the logs", async () => {
   const cases = [["0 12 * * FRI", FRI_FINAL, fridayWorld({ result: "noop" })], ["0 12 * * FRI", FRI_FINAL, fakeWorld()],
     ["0 8 * * *", TUE_DAILY, dailyCase({ runs: [{ ...TUE_RUN, conclusion: "failure" }] })],
+    ["0 8 * * *", TUE_DAILY, dailyCase()],
     ["0 4 * * MON", MON_FINAL, mondayCase({ runs: [{ conclusion: "cancelled" }] })]];
   for (const [cron, when, world] of cases) {
     const out = await invoke(cron, when, world);
@@ -793,10 +931,11 @@ test("alerts and logs are public-safe: fixed templates, no planted text from Git
     }
     for (const m of out.sent) {
       assert.deepEqual(m.assignees, ["archievalmariano"]);
-      assert.match(m.subject, /^DOGEAR watchdog: [A-Z_]+ \d{4}-\d{2}-\d{2}$/);
+      assert.match(m.subject, /^DOGEAR watchdog: [A-Z_]+ \d{4}-\d{2}-\d{2}( \(issue week \d{4}-\d{2}-\d{2}\))?$/);
       for (const line of m.text.split("\n").filter(Boolean)) {
-        assert.ok(/^(Check|Target|Week|Code): [a-z0-9_ -]+$/i.test(line) || Object.values(MESSAGES).includes(line)
-          || /^https:\/\/github\.com\/archievalmariano\/dogear\/actions\/runs\/\d+$/.test(line), line);
+        assert.ok(/^(Check|Target|Week|Code|Observed Manila date|Issue week): [a-z0-9_ -]+$/i.test(line)
+          || Object.values(MESSAGES).includes(line) || Object.values(MISSING_START_REASONS).includes(line)
+          || /^https:\/\/github\.com\/archievalmariano\/dogear\/actions\/runs\/\d+(\/attempts\/1)?$/.test(line), line);
       }
     }
   }
@@ -806,7 +945,7 @@ test("alerts and logs are public-safe: fixed templates, no planted text from Git
 // ---- alert delivery: the GitHub App issue path (DOGEAR-WATCHDOG-ALERTS-PLAN rev 2) ------------
 
 const ALERT = buildAlert({ check: "daily", target: "production", owner: "archievalmariano", repo: "dogear" },
-  { code: "SCHEDULE_DROPPED", week: "2026-10-19", runIds: [] });
+  { code: "SCHEDULE_DROPPED", week: "2026-10-19", observedDate: "2026-10-20", runIds: [] });
 const fromB64url = (part) => Buffer.from(part.replace(/-/g, "+").replace(/_/g, "/"), "base64");
 
 test("the App JWT: RS256, iss = the App ID, iat 60 s back, exp 9 min ahead, and it verifies", async () => {

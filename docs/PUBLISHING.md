@@ -355,7 +355,7 @@ CLEAR, 15 October 2026). **Not enabled by this code:** the owner creates the
 
 ### 4c. The watchdog (`hosting/dogear-scheduler`; DOGEAR-WATCHDOG-PLAN rev 4 and DOGEAR-WATCHDOG-ALERTS-PLAN rev 2, Codex CLEAR)
 
-A Cloudflare Worker with Cron Triggers. **Read-only:** GitHub `GET` only, to five
+A Cloudflare Worker with Cron Triggers. **Read-only:** GitHub `GET` only, to
 allowlisted endpoints, with a fine-grained token (Actions, Contents, Metadata: **read**;
 the job-log redirect is fetched without it), and the public host's `/current.json` and
 issue. It never dispatches, reruns, stages, promotes, holds or resumes; its source holds
@@ -377,10 +377,37 @@ no request method (tested). **Inert** until `WATCH_ENABLED` is `"true"` (a revie
   served with its recorded SHA-256, and the latest right-target promote run since Monday
   06:00 (scheduled or manual) succeeded. Otherwise `ISSUE_UNSERVED`,
   `MONDAY_UNVERIFIED`, `MONDAY_HELD`, `MONDAY_NOT_PUBLISHED` or `HOST_UNREADABLE`.
-- **Daily 16:00:** today's scheduled promote run (Manila day; 7 h 53 min of grace after
-  08:07, against observed delays of up to 5 h 23 min) completed with `success` (`SCHEDULE_DROPPED`, `PROMOTE_RUN_FAILED`,
-  `PROMOTE_RUN_PENDING`, `EMERGENCY_STOP`); stage and promote are `active`
-  (`WORKFLOW_DISABLED`); `main`'s last commit is under 50 days old (`INACTIVITY_SOON`).
+- **Daily 16:00:** a scheduled promote run on `main` must be created between Manila
+  midnight and the check (7 h 53 min of grace after 08:07). `SCHEDULE_DROPPED`
+  means the active promote workflow has no run in that window. The alert names the
+  observed date and the issue week. With a run present, attempt 1 supplies the outcome
+  (`PROMOTE_RUN_FAILED`, `PROMOTE_RUN_PENDING`, `EMERGENCY_STOP`, `WRONG_TARGET`,
+  or `WATCHDOG_CANNOT_READ`). The watchdog reads attempt-1 jobs for each candidate
+  and fetches attempt-1 run status when GitHub lists a rerun. A later rerun does not
+  change the first attempt's outcome. Among eligible runs, the newest still supplies the
+  promote outcome. Stage and promote must be `active` (`WORKFLOW_DISABLED`), and
+  `main`'s last commit must be under 50 days old (`INACTIVITY_SOON`).
+- **Isolated late catch-up (Tuesday–Sunday, production):** a missing start opens no
+  issue only if all of these hold, in which case the Worker logs a structured warning
+  (observed date, issue week, deadline, verified SHA-256) and the late arrival is
+  reconciled manually:
+  - the previous Manila date had a scheduled start;
+  - it is the check's only finding;
+  - production serves the expected issue week with bytes matching the published
+    SHA-256 (one re-read on failure).
+
+  Otherwise `SCHEDULE_DROPPED` stays urgent with its reason: publication stale, ahead,
+  unreadable or not verified; no scheduled start on the previous date either; or other
+  evidence in the same check. Monday daily checks and the staging target are never
+  downgraded. A manual dispatch is not a scheduled start.
+- **Late runs, judged the next day:** a scheduled run created after its own date's
+  16:00 deadline (strictly after; one created exactly at 16:00 is judged that day) is
+  judged by its first attempt at the next daily check, from the run list that check
+  already reads. A successful late run stays quiet. A failed, stopped, pending,
+  wrong-target or unreadable first attempt is urgent (`PROMOTE_RUN_FAILED`,
+  `EMERGENCY_STOP`, `PROMOTE_RUN_PENDING`, `WRONG_TARGET`, `WATCHDOG_CANNOT_READ`). That
+  alert links attempt 1 and names the run's own Manila date and issue week, even if a
+  rerun succeeded.
 - **Its own failures:** `WATCHDOG_CANNOT_READ` (GitHub unreadable, rate-limited, a result
   line missing), `WATCHDOG_ERROR` (then the invocation fails).
 - **Alerts:** one **issue per finding** in the private repository
