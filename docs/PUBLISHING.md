@@ -400,6 +400,14 @@ no request method (tested). **Inert** until `WATCH_ENABLED` is `"true"` (a revie
   unreadable or not verified; no scheduled start on the previous date either; or other
   evidence in the same check. Monday daily checks and the staging target are never
   downgraded. A manual dispatch is not a scheduled start.
+- **Late runs, judged the next day:** a scheduled run created after its own date's
+  16:00 deadline (strictly after; one created exactly at 16:00 is judged that day) is
+  judged by its first attempt at the next daily check, from the run list that check
+  already reads. A successful late run stays quiet. A failed, stopped, pending,
+  wrong-target or unreadable first attempt is urgent (`PROMOTE_RUN_FAILED`,
+  `EMERGENCY_STOP`, `PROMOTE_RUN_PENDING`, `WRONG_TARGET`, `WATCHDOG_CANNOT_READ`). That
+  alert links attempt 1 and names the run's own Manila date and issue week, even if a
+  rerun succeeded.
 - **Its own failures:** `WATCHDOG_CANNOT_READ` (GitHub unreadable, rate-limited, a result
   line missing), `WATCHDOG_ERROR` (then the invocation fails).
 - **Alerts:** one **issue per finding** in the private repository

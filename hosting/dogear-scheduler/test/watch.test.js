@@ -775,8 +775,10 @@ test("Nov 23 publication verifies and Tuesday missing start identifies both date
 });
 
 test("daily initiation: Manila midnight and 16:00 are inclusive and manual dispatch is excluded", async () => {
-  for (const [stamp, event, branch, expected] of [
-    ["2026-11-23T15:59:59.999Z", "schedule", "main", ["SCHEDULE_DROPPED"]],
+  // readsJobs: today's runs, and the previous date's runs created after its 16:00 deadline
+  // (judged by their first attempt at this check), are read; nothing else is.
+  for (const [stamp, event, branch, expected, readsJobs = expected.length === 0] of [
+    ["2026-11-23T15:59:59.999Z", "schedule", "main", ["SCHEDULE_DROPPED"], true],
     ["2026-11-23T16:00:00Z", "schedule", "main", []],
     ["2026-11-24T07:59:59.999Z", "schedule", "main", []],
     ["2026-11-24T08:00:00Z", "schedule", "main", []],
@@ -789,7 +791,7 @@ test("daily initiation: Manila midnight and 16:00 are inclusive and manual dispa
       lastCommit: "2026-11-19T00:00:00Z" });
     const out = await invoke("0 8 * * *", at("2026-11-24T08:00:00Z"), world);
     assert.deepEqual(out.codes, expected, stamp);
-    assert.equal(world.requests.some(({ url }) => url.includes("/jobs?")), expected.length === 0, stamp);
+    assert.equal(world.requests.some(({ url }) => url.includes("/jobs?")), readsJobs, stamp);
   }
 });
 

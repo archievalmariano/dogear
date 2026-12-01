@@ -38,15 +38,19 @@ export const MISSING_START_REASONS = Object.freeze({
   "other-urgent-evidence": "The same check found other evidence requiring attention.",
 });
 
-export function buildAlert({ check, target, owner, repo }, { code, week, runIds, observedDate, attempt, reason }) {
+export const LATE_RUN = "This scheduled run was created after that date's 16:00 deadline, so this next daily check judged its first attempt.";
+
+export function buildAlert({ check, target, owner, repo }, { code, week, runIds, observedDate, attempt, reason, late }) {
   if (!Object.hasOwn(MESSAGES, code)) throw new Error(`dogear-scheduler: unknown alert code ${code}`);
   const links = runIds.filter((id) => Number.isSafeInteger(id))
     .map((id) => `https://github.com/${owner}/${repo}/actions/runs/${id}${attempt === 1 ? "/attempts/1" : ""}`);
   const dropped = code === "SCHEDULE_DROPPED";
-  const dates = dropped ? [`Observed Manila date: ${observedDate}`, `Issue week: ${week}`] : [`Week: ${week}`];
-  const subjectDate = dropped ? `${observedDate} (issue week ${week})` : week;
+  const dated = dropped || (late === true && typeof observedDate === "string");
+  const dates = dated ? [`Observed Manila date: ${observedDate}`, `Issue week: ${week}`] : [`Week: ${week}`];
+  const subjectDate = dated ? `${observedDate} (issue week ${week})` : week;
   const lines = [`Check: ${check}`, `Target: ${target}`, ...dates, `Code: ${code}`, "", MESSAGES[code],
     ...(dropped && Object.hasOwn(MISSING_START_REASONS, reason) ? [MISSING_START_REASONS[reason]] : []),
+    ...(late === true && !dropped ? [LATE_RUN] : []),
     ...(links.length ? ["", ...links] : [])];
   return { subject: `DOGEAR watchdog: ${code} ${subjectDate}`, text: lines.join("\n") + "\n" };
 }

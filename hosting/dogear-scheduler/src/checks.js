@@ -93,6 +93,16 @@ export function scheduledPromotesToday(runs, now) {
     && Date.parse(r.created_at) >= since && Date.parse(r.created_at) <= now.getTime());
 }
 
+// Scheduled runs of the previous Manila date created after its 16:00 deadline: that date's
+// check could not see them, so the next check judges their first attempts. A run created
+// exactly at 16:00 was already judged on its own date.
+export function lateFromPreviousDate(runs, now) {
+  const midnight = dayStart(now).getTime();
+  const previousDeadline = midnight - DAY_MS + 16 * 3600 * 1000;
+  return runs.filter((r) => r.event === "schedule" && r.head_branch === "main"
+    && Date.parse(r.created_at) > previousDeadline && Date.parse(r.created_at) < midnight);
+}
+
 // A gate skipped because routing never succeeded does not prove a staging run.
 function dailyTarget(jobs, caller) {
   const target = runTarget(jobs, caller);
@@ -101,7 +111,21 @@ function dailyTarget(jobs, caller) {
 
 // PLAN §2.3, at 16:00 Manila: creation proves initiation. The first attempt's
 // jobs and outcome tell us what happened after initiation.
-export function daily({ workflows, runs, jobsById, firstAttemptsById = {}, lastCommitDate, now, target }) {
+// The first-attempt outcome of one late run of the previous date; null when it succeeded.
+function lateOutcome(run, first, jobs, target) {
+  if (!first || !Array.isArray(jobs)) return "WATCHDOG_CANNOT_READ";
+  const attempt1 = { ...run, status: first.status, conclusion: first.conclusion };
+  const state = runState(attempt1, jobs, "promote");
+  const t = dailyTarget(jobs, "promote");
+  if (t === "unknown") return attempt1.status !== "completed" ? "PROMOTE_RUN_PENDING" : state === "stop" ? "EMERGENCY_STOP" : "WATCHDOG_CANNOT_READ";
+  if (t !== target) return "WRONG_TARGET";
+  if (state === "stop") return "EMERGENCY_STOP";
+  if (state === "failed") return "PROMOTE_RUN_FAILED";
+  if (state === "pending") return "PROMOTE_RUN_PENDING";
+  return succeeded(job(jobs, "promote / route")) && succeeded(job(jobs, "promote / publish")) ? null : "WATCHDOG_CANNOT_READ";
+}
+
+export function daily({ workflows, runs, jobsById, firstAttemptsById = {}, lateRuns = [], lastCommitDate, now, target }) {
   const week = currentMonday(now);
   const out = [];
   const promoteActive = workflows["dogear-promote.yml"] === "active";
@@ -132,6 +156,15 @@ export function daily({ workflows, runs, jobsById, firstAttemptsById = {}, lastC
     else if (!succeeded(job(jobsById[run.id], "promote / route"))
         || !succeeded(job(jobsById[run.id], "promote / publish"))) {
       out.push(finding("WATCHDOG_CANNOT_READ", week, [run.id]));
+    }
+  }
+  // The previous date's late runs, each judged on its own first attempt and reported with
+  // its own Manila date and issue week. A successful late run stays quiet.
+  for (const late of newestFirst(lateRuns)) {
+    const code = lateOutcome(late, late.run_attempt === 1 ? late : firstAttemptsById[late.id], jobsById[late.id], target);
+    if (code) {
+      const created = new Date(late.created_at);
+      out.push({ ...finding(code, currentMonday(created), [late.id]), observedDate: manilaDate(created), late: true });
     }
   }
   const last = Date.parse(lastCommitDate);

@@ -6,7 +6,7 @@
 // credential). NOT DEPLOYED; inert until WATCH_ENABLED is "true".
 import { CannotRead, createClient } from "./github.js";
 import { readServed } from "./served.js";
-import { daily, friday, monday, scheduledPromotesToday } from "./checks.js";
+import { daily, friday, lateFromPreviousDate, monday, scheduledPromotesToday } from "./checks.js";
 import { buildAlert, sendAlert } from "./alert.js";
 import { currentMonday, dayStart, fridayStart, manilaDate, manilaTime, manilaWeekday, mondayRollover, DAY_MS } from "./time.js";
 
@@ -65,8 +65,9 @@ async function runsSince(client, workflow, since, event) {
 }
 
 async function dailyPromoteEvidence(client, now) {
-  // From the previous Manila midnight: only today's runs are judged; the previous date's
-  // scheduled runs only show whether that date had a start (isolated vs consecutive misses).
+  // From the previous Manila midnight: today's runs are judged, the previous date's runs
+  // created after its 16:00 deadline are judged by their first attempts, and any previous-date
+  // scheduled run shows that date had a start (isolated vs consecutive misses).
   const previousMidnight = new Date(dayStart(now).getTime() - DAY_MS);
   const body = await listRuns(client, "dogear-promote.yml", previousMidnight, "schedule");
   if (body.total_count > body.workflow_runs.length || body.workflow_runs.some((r) =>
@@ -77,10 +78,11 @@ async function dailyPromoteEvidence(client, now) {
   }
   const listed = body.workflow_runs.map(pickRun);
   const runs = scheduledPromotesToday(listed, now);
+  const lateRuns = lateFromPreviousDate(listed, now);
   const previousDateHadStart = listed.some((r) => r.event === "schedule" && r.head_branch === "main"
     && Date.parse(r.created_at) >= previousMidnight.getTime() && Date.parse(r.created_at) < dayStart(now).getTime());
   const jobsById = {}, firstAttemptsById = {};
-  for (const run of runs) {
+  for (const run of [...runs, ...lateRuns]) {
     const path = `actions/runs/${run.id}/attempts/1`;
     try {
       if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) {
@@ -98,7 +100,7 @@ async function dailyPromoteEvidence(client, now) {
       jobsById[run.id] = null;
     }
   }
-  return { runs, jobsById, firstAttemptsById, previousDateHadStart };
+  return { runs, lateRuns, jobsById, firstAttemptsById, previousDateHadStart };
 }
 
 // Why a missing daily start stays urgent (production, Tuesday to Sunday).
@@ -202,7 +204,7 @@ export default {
       findings = [{ code: failure ? "WATCHDOG_ERROR" : "WATCHDOG_CANNOT_READ", week: currentMonday(now), runIds: [] }];
     }
     log({ level: findings.length ? "warn" : "info", msg: "check done", check: plan.check, final: plan.final, target,
-      findings: findings.map(({ code, week, runIds, observedDate, attempt, reason }) => ({ code, week, runIds, observedDate, attempt, reason })) });
+      findings: findings.map(({ code, week, runIds, observedDate, attempt, reason, late }) => ({ code, week, runIds, observedDate, attempt, reason, late })) });
     let sendError = null;
     for (const f of findings) {
       try {

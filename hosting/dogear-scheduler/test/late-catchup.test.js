@@ -213,3 +213,61 @@ test("Friday final: a staged unattended run is quiet; no scheduled stage run is 
   assert.deepEqual((await invoke(FRI_FINAL, "2026-11-27T12:00:00Z", world({ stage }))).codes, []);
   assert.deepEqual((await invoke(FRI_FINAL, "2026-11-27T12:00:00Z", world({ stage: [] }))).codes, ["STAGE_RUN_MISSING"]);
 });
+
+// ---------------------------------------------------------------- the next day judges the previous date's late runs
+
+const DEC2 = "2026-12-02T08:00:00Z"; // Wednesday 16:00 PHT
+const wed = () => run("2026-12-02T01:00:00Z"); // Wednesday's own scheduled run, successful
+
+test("next day: Tuesday's run created at 17:30 PHT failing on attempt 1 is PROMOTE_RUN_FAILED at Wednesday's check", async () => {
+  const late = run("2026-12-01T09:30:00Z", { conclusion: "failure" });
+  const tue = await invoke(DAILY, DEC1, world({ promote: nov30(), served: real })); // before the run existed
+  assert.deepEqual(tue.issues, [], "Tuesday 16:00: the #13 warning, no alert");
+  const out = await invoke(DAILY, DEC2, world({ promote: [...nov30(), late, wed()], served: real }));
+  assert.deepEqual(out.codes, ["PROMOTE_RUN_FAILED"]);
+  const issue = out.issues[0];
+  assert.equal(issue.title, "DOGEAR watchdog: PROMOTE_RUN_FAILED 2026-12-01 (issue week 2026-11-30)");
+  assert.match(issue.body, /Observed Manila date: 2026-12-01\nIssue week: 2026-11-30/);
+  assert.match(issue.body, /created after that date's 16:00 deadline/);
+  assert.ok(issue.body.includes(`/actions/runs/${late.id}/attempts/1`));
+});
+
+test("next day: the same late failure followed by a successful manual rerun (attempt 2) is still PROMOTE_RUN_FAILED", async () => {
+  const late = run("2026-12-01T09:30:00Z", { attempt: 2 });
+  const firstAttempts = { [late.id]: { run: { ...late, run_attempt: 1, conclusion: "failure" }, jobs: promoteJobs("failure") } };
+  const out = await invoke(DAILY, DEC2, world({ promote: [...nov30(), late, wed()], firstAttempts, served: real }));
+  assert.deepEqual(out.codes, ["PROMOTE_RUN_FAILED"]);
+  assert.ok(out.issues[0].body.includes(`/actions/runs/${late.id}/attempts/1`));
+});
+
+test("next day: a late successful run (a no-op catch-up) stays quiet", async () => {
+  const late = run("2026-12-01T09:30:00Z");
+  const out = await invoke(DAILY, DEC2, world({ promote: [...nov30(), late, wed()], served: real }));
+  assert.deepEqual(out.issues, []);
+});
+
+test("next day: a late stopped first attempt and late unreadable first-attempt evidence stay urgent", async () => {
+  const stopped = run("2026-12-01T09:30:00Z", { conclusion: "skipped", jobs: [job("promote", "skipped")] });
+  assert.deepEqual((await invoke(DAILY, DEC2, world({ promote: [...nov30(), stopped, wed()], served: real }))).codes, ["EMERGENCY_STOP"]);
+  const unread = run("2026-12-01T09:30:00Z");
+  const out = await invoke(DAILY, DEC2, world({ promote: [...nov30(), unread, wed()], served: real,
+    status: { [`actions/runs/${unread.id}/attempts/1/jobs`]: 503 } }));
+  assert.deepEqual(out.codes, ["WATCHDOG_CANNOT_READ"]);
+  assert.ok(out.issues[0].body.includes(`/actions/runs/${unread.id}/attempts/1`));
+});
+
+test("boundary: a run created exactly at 16:00 PHT is judged on its own date and not again the next day", async () => {
+  const atDeadline = run("2026-12-01T08:00:00Z", { conclusion: "failure" });
+  const tue = await invoke(DAILY, DEC1, world({ promote: [...nov30(), atDeadline], served: real }));
+  assert.deepEqual(tue.codes, ["PROMOTE_RUN_FAILED"], "judged at Tuesday's check");
+  const out = await invoke(DAILY, DEC2, world({ promote: [...nov30(), atDeadline, wed()], served: real }));
+  assert.deepEqual(out.issues, [], "not judged twice");
+});
+
+test("Monday daily: Sunday's run created after 16:00 that failed is judged at Monday's check", async () => {
+  const sundayLate = run("2026-11-29T10:00:00Z", { conclusion: "failure" });
+  const monday = run("2026-11-30T01:33:33Z");
+  const out = await invoke(DAILY, "2026-11-30T08:00:00Z", world({ promote: [sundayLate, monday], served: real }));
+  assert.deepEqual(out.codes, ["PROMOTE_RUN_FAILED"]);
+  assert.equal(out.issues[0].title, "DOGEAR watchdog: PROMOTE_RUN_FAILED 2026-11-29 (issue week 2026-11-23)");
+});
