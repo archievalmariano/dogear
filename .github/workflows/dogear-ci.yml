@@ -19,7 +19,9 @@ concurrency:
 
 jobs:
   python:
-    runs-on: ubuntu-latest
+    # ubuntu-24.04, not ubuntu-latest: setup-python has no Python 3.9 for Ubuntu 26.04,
+    # and 3.9 is the Mac's system Python that this matrix covers.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
