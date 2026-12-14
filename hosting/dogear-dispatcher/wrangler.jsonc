@@ -1,0 +1,27 @@
+// dogear-dispatcher: starts DOGEAR's existing GitHub workflows on time (PUBLISHING §4d).
+// It only starts them: GitHub still builds, validates, stages and publishes. Separate
+// from the read-only watchdog (dogear-scheduler), which it neither changes nor calls.
+// Inert until DISPATCH_ENABLED is "true" (a reviewed PR). No public URL.
+// Secrets, set by the owner with `wrangler secret put`, never committed. They belong to
+// a GitHub App of its own (archievalmariano-dogear-dispatch), installed only on
+// archievalmariano/dogear with Actions: write; never the watchdog's token or alert App:
+//   DISPATCH_APP_ID               the App's numeric ID
+//   DISPATCH_APP_INSTALLATION_ID  its installation on dogear (the only one)
+//   DISPATCH_APP_PRIVATE_KEY      its private key, PKCS#8 PEM
+// The crons MUST equal the SLOTS in src/dispatch.js (a test enforces it). Weekdays are
+// NAMED: Cloudflare numbers them 1 = Sunday, GitHub 0 = Sunday.
+{
+  "name": "dogear-dispatcher",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-16",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  "triggers": {
+    "crons": ["10,40 3 * * FRI", "40 4 * * FRI", "10,40 22 * * SUN", "40 23 * * SUN"]
+  },
+  "vars": {
+    "DISPATCH_TARGET": "staging",
+    "DISPATCH_ENABLED": "false"
+  }
+}

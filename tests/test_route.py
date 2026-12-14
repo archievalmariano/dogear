@@ -1,8 +1,9 @@
 """The publish workflow's routing (PUBLISHING §4b): the workflow's own scripts, run
 with bash over every case. Unattended production (the production-scheduled
-environment, no reviewer) only for a first-attempt schedule event on main of this
-repository, from exactly dogear-stage.yml with stage-next or dogear-promote.yml
-with promote; everything else is the reviewed production environment, or fails."""
+environment, no reviewer) only for a first-attempt schedule event, or a dispatch by the
+dogear-dispatcher App (§4d), on main of this repository, from exactly dogear-stage.yml
+with stage-next or dogear-promote.yml with promote; everything else is the reviewed
+production environment, or fails."""
 
 from __future__ import annotations
 
@@ -19,6 +20,8 @@ STAGE = f"{REPO}/.github/workflows/dogear-stage.yml@refs/heads/main"
 PROMOTE = f"{REPO}/.github/workflows/dogear-promote.yml@refs/heads/main"
 OPERATE = f"{REPO}/.github/workflows/dogear-operate.yml@refs/heads/main"
 STAGING_OPS = f"{REPO}/.github/workflows/dogear-staging-ops.yml@refs/heads/main"
+OWNER = "archievalmariano"  # also the actor of GitHub's own schedule events, and of any personal token
+APP = "archievalmariano-dogear-dispatch[bot]"
 OPS = ("status", "reconcile", "stage-next", "stage", "promote", "launch", "correct", "rollback", "restore",
        "hold", "resume", "abandon")
 
@@ -52,16 +55,18 @@ def run(script: str, env: dict) -> tuple:
 
 
 def route(target="production", op="promote", event="schedule", attempt="1", ref="refs/heads/main",
-          caller=PROMOTE, repo=REPO) -> tuple:
+          caller=PROMOTE, repo=REPO, actor=OWNER, by=None) -> tuple:
     code, out = run(ROUTE, {"TARGET": target, "OP": op, "EVENT": event, "ATTEMPT": attempt, "REF": ref,
-                            "CALLER": caller, "REPO": repo})
+                            "CALLER": caller, "REPO": repo, "ACTOR": actor, "TRIGGERED_BY": actor if by is None else by,
+                            "DISPATCHER": APP})
     return (out.get("environment"), out.get("unattended")) if code == 0 else ("FAIL", None)
 
 
 def asserted(environment, unattended, target="production", op="promote", event="schedule", attempt="1",
-             ref="refs/heads/main") -> bool:
+             ref="refs/heads/main", actor=OWNER, by=None) -> bool:
     code, _ = run(ASSERT, {"ENVIRONMENT": environment, "UNATTENDED": unattended, "TARGET": target, "OP": op,
-                           "EVENT": event, "ATTEMPT": attempt, "REF": ref})
+                           "EVENT": event, "ATTEMPT": attempt, "REF": ref, "ACTOR": actor,
+                           "TRIGGERED_BY": actor if by is None else by, "DISPATCHER": APP})
     return code == 0
 
 
@@ -105,6 +110,65 @@ class RouteTests(unittest.TestCase):
         for target in ("", "prod", "production-scheduled", "staging ", "Production"):
             with self.subTest(target=target):
                 self.assertEqual(route(target=target), ("FAIL", None))
+
+
+class DispatcherRouteTests(unittest.TestCase):
+    """§4d: the App's dispatch is treated as a schedule event, and nothing else is."""
+
+    APP_RUN = dict(event="workflow_dispatch", actor=APP)
+
+    def test_the_apps_two_dispatches_run_unattended_exactly_like_the_schedule(self):
+        self.assertEqual(route(op="stage-next", caller=STAGE, **self.APP_RUN), ("production-scheduled", "1"))
+        self.assertEqual(route(op="promote", caller=PROMOTE, **self.APP_RUN), ("production-scheduled", "1"))
+        self.assertEqual(route(target="staging", op="promote", **self.APP_RUN), ("staging", "1"))
+        for op in ("stage-next", "promote"):
+            self.assertTrue(asserted("production-scheduled", "1", op=op, **self.APP_RUN))
+
+    def test_no_person_or_other_app_gets_the_unattended_route(self):
+        for actor in (OWNER, "", "archievalmariano-dogear-dispatch", "dogear-dispatch[bot]", APP + "x", "x" + APP,
+                      APP.upper(), "github-actions[bot]", "dependabot[bot]", "archievalmariano-dogear-dispatchb"):
+            with self.subTest(actor):
+                self.assertEqual(route(event="workflow_dispatch", actor=actor), ("production", "0"))
+                self.assertFalse(asserted("production-scheduled", "1", event="workflow_dispatch", actor=actor))
+
+    def test_a_persons_rerun_of_an_app_run_is_reviewed(self):
+        rerun = dict(self.APP_RUN, by=OWNER, attempt="2")
+        self.assertEqual(route(**rerun), ("production", "0"))
+        self.assertFalse(asserted("production-scheduled", "1", **rerun))
+        self.assertTrue(asserted("production", "0", **rerun))
+        self.assertEqual(route(**dict(rerun, attempt="1")), ("production", "0"))  # both identities are needed
+
+    def test_anything_else_the_app_starts_or_reruns_fails_and_never_waits_for_approval(self):
+        cases = {"its own rerun": dict(attempt="2"), "rerun of a schedule": dict(event="schedule", actor=OWNER, by=APP, attempt="2"),
+                 "rerun of a person's run": dict(actor=OWNER, by=APP, attempt="2"),
+                 "a tag": dict(ref="refs/tags/v1"), "a branch": dict(ref="refs/heads/x"), "a fork": dict(repo="x/dogear"),
+                 "another event": dict(event="repository_dispatch"), "crossed pair": dict(op="stage-next")}
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.assertEqual(route(**dict(self.APP_RUN, **change)), ("FAIL", None))
+        for op in OPS:
+            for caller in (STAGE, PROMOTE, OPERATE):
+                if (op, caller) not in (("stage-next", STAGE), ("promote", PROMOTE)):
+                    with self.subTest(op=op, caller=caller):
+                        self.assertEqual(route(op=op, caller=caller, **self.APP_RUN), ("FAIL", None))
+
+    def test_the_assertion_still_fails_closed_for_the_app(self):
+        for change in (dict(attempt="2"), dict(ref="refs/heads/x"), dict(op="correct"), dict(by=OWNER),
+                       dict(event="repository_dispatch")):
+            with self.subTest(change):
+                self.assertFalse(asserted("production-scheduled", "1", **dict(self.APP_RUN, **change)))
+
+    def test_both_scripts_read_the_runs_real_identity(self):
+        for name in ("Route", "Assert the route"):
+            env = TEXT.split(f"- name: {name}\n", 1)[1].split("run: |\n", 1)[0]
+            for line in ("ACTOR: ${{ github.actor }}", "TRIGGERED_BY: ${{ github.triggering_actor }}", f'DISPATCHER: "{APP}"'):
+                self.assertIn(line, env, name)
+
+    def test_the_emergency_stop_covers_the_app_as_it_covers_the_schedule(self):
+        for name in ("dogear-stage.yml", "dogear-promote.yml"):
+            text = (WORKFLOW.parent / name).read_text(encoding="utf-8")
+            self.assertIn("    if: ${{ (github.event_name != 'schedule' && github.actor != '" + APP + "') "
+                          "|| vars.PUBLICATION_ENABLED == 'true' }}\n", text, name)
 
 
 class RouteAssertionTests(unittest.TestCase):

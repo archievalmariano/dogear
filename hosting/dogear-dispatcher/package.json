@@ -1,0 +1,9 @@
+{
+  "name": "dogear-dispatcher",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Starts DOGEAR's existing stage and promote workflows on time, from Cron Triggers. Not deployed.",
+  "scripts": { "test": "node --test test/*.test.js" },
+  "devDependencies": { "wrangler": "4.138.0" }
+}

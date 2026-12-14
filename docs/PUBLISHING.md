@@ -47,8 +47,8 @@ Phone (final QR): GET /2026-10-12/ (the week's active web revision, looked up in
 GitHub's own `on: schedule` crons start the stage and promote workflows. GitHub
 runs scheduled jobs late and sometimes drops them silently (GOTO's experience), so a
 standalone `dogear-scheduler` Cloudflare Worker **watches** them and alerts (§4c). It
-never starts a run: a dispatched run would be reviewed production (§4b), and the
-watchdog holds no credential that could start or change anything.
+never starts a run and holds no credential that could start or change anything. A second,
+separate Worker, `dogear-dispatcher` (§4d; not deployed), starts the same two workflows on time.
 
 **Kept separate from GOTO:**
 
@@ -214,13 +214,16 @@ approval like any other edit.
 ## 4. Scheduler and state transitions
 
 **Triggers** (Philippine time; Manila is UTC+8 with no DST): the GitHub crons in the
-workflows, and the watchdog's checks (§4c), which only read and alert.
+workflows, the dispatcher's slots (§4d, once enabled), and the watchdog's checks (§4c),
+which only read and alert.
 
 | When (PHT) | Cron (UTC) | What |
 |---|---|---|
 | Fri 11:07 | `7 3 * * 5` | `dogear-stage.yml`: stage W+1 |
 | Mon 03:37 / 05:07 / 07:07 | `37 19 * * 0` / `7 21 * * 0` / `7 23 * * 0` | `dogear-promote.yml`: promote (a run before Mon 06:00 is a no-op; the first after it publishes) |
 | Daily 08:07 | `7 0 * * *` | `dogear-promote.yml`: catch-up (the current week only) |
+| Fri 11:10 / 11:40 / 12:40 | `10,40 3 * * FRI` / `40 4 * * FRI` | dispatcher: start `dogear-stage.yml` unless an automated run succeeded or is under way |
+| Mon 06:10 / 06:40 / 07:40 | `10,40 22 * * SUN` / `40 23 * * SUN` | dispatcher: the same for `dogear-promote.yml` |
 | Fri 14:00 / 20:00 | `0 6 * * FRI` / `0 12 * * FRI` | watchdog: Friday, first look / final |
 | Mon 09:00 / 12:00 | `0 1 * * MON` / `0 4 * * MON` | watchdog: Monday, first look / final |
 | Daily 16:00 | `0 8 * * *` | watchdog: today's run (the deadline) |
@@ -289,10 +292,11 @@ CLEAR, 15 October 2026). **Not enabled by this code:** the owner creates the
 
 - **Routing.** `_dogear-publish.yml`'s `route` job (no environment, no secrets)
   sends a run to the unattended `production-scheduled` environment (no reviewer)
-  only for a **first-attempt `schedule` event on `main`** of this repository, from
+  only for a **first-attempt automated run on `main`** of this repository, from
   exactly `dogear-stage.yml` with `stage-next` or `dogear-promote.yml` with
-  `promote`. Everything else (reruns, `workflow_dispatch`, every `operate` op) is
-  the reviewed `production` environment. The publish job's first step re-asserts
+  `promote`. Automated means a `schedule` event, or a `workflow_dispatch` by the
+  dispatcher's own GitHub App (§4d). Everything else (reruns, a person's
+  `workflow_dispatch`, every `operate` op) is the reviewed `production` environment. The publish job's first step re-asserts
   the route against its own context before any secret is used (a rerun of only that
   job reuses the route's outputs) and fails closed on any mismatch. Staging's
   scheduled runs rehearse the same unattended rules in the `staging` environment.
@@ -454,6 +458,101 @@ no request method (tested). **Inert** until `WATCH_ENABLED` is `"true"` (a revie
   8. the owner observes the **first complete unattended production cycle**: the Friday
      14:00 and 20:00 checks, the Monday 09:00, 12:00 and 13:00 checks, and the runs they
      cover. Until then unattended production is not relied on (§4b).
+
+---
+
+### 4d. The dispatcher (`hosting/dogear-dispatcher`; **not deployed**)
+
+**Why.** GitHub starts its crons later and later: 4-5 h in October, 11-16 h by
+mid-December 2026. On Mon 14 December none of the Monday slots had started by 11:30, and a
+valid, staged issue had to be published by hand. The watchdog's Cloudflare crons fire within
+about a minute over the same weeks (Cloudflare documents no guarantee).
+
+**What it does.** At each slot in §4's table it lists the workflow's automated runs since
+Friday 00:00 or Monday 06:00 Manila and, unless one succeeded or is under way, sends one
+`workflow_dispatch` (`ref: main`, `target`, never a week). It builds, validates, stages and
+publishes nothing, reads no proof, and has no storage and no public URL. A failed run is started
+again by the next slot, so at most three starts a week; a held week therefore shows up to three
+red runs. The watchdog is unchanged and neither Worker calls the other; the dispatcher's bundle
+includes three of the watchdog's source files (bounded fetch, App JWT, Manila calendar).
+
+**Identity.** GitHub records the owner as the actor of manual runs, of personal tokens and of
+its own schedule events, so a token of the owner's could not be told from the owner. The
+dispatcher therefore has its own GitHub App, `archievalmariano-dogear-dispatch`, and the route
+accepts a dispatch as automated only when both `github.actor` and `github.triggering_actor`
+are that App. Nothing else about §4b changes: the same two op and workflow pairs, first attempt,
+`main`, the same environment, and the same unattended rules (only the saved Friday proof
+publishes; anything else holds). A person's dispatch still waits for the owner. Any other run
+the App starts or reruns through the publisher **fails at the route**, so it never sits at the
+approval gate. `PUBLICATION_ENABLED` stops the App's runs exactly as it stops scheduled ones.
+
+**Duplicates.**
+
+| Case | Outcome |
+|---|---|
+| Dispatcher and GitHub's cron both start | The publish job's group runs one at a time; the second promote is a no-op |
+| GitHub's cron arrives hours after publication | No-op that writes nothing |
+| GitHub's Friday cron arrives after the dispatcher staged | Next week is staged again: same content if the inputs are the same, but a new `generatedAt` and so a new hash. An editorial change merged in between is picked up. Existing behaviour |
+| The dispatch's answer is lost | No retry in that slot; the next one finds the run |
+| Two runs at once on different state | The publication-data push lease and the registry's conditional write refuse the loser |
+| A queued publish job replaced by a newer one | GitHub cancels the older pending one; the newer does the same work |
+
+**GitHub's crons stay, all of them.** They are an independent fallback that costs nothing, and
+the watchdog's Friday and daily checks accept only `schedule` events, so removing them would
+raise an alert every Friday and every day. For the same reason, a *late* GitHub cron still raises
+`STAGE_RUN_MISSING` (Friday) or `SCHEDULE_DROPPED` (daily) when the dispatcher has already done
+the work; Monday's check accepts dispatched runs. Reconsider Friday's cron only after four good
+weekly cycles and a separate, reviewed watchdog change. Keep the daily catch-up regardless.
+
+**Permissions.** One new credential: the App's key, held only as a Cloudflare Worker secret.
+
+| Existing credential | Why it can't be reused |
+|---|---|
+| Watchdog `GITHUB_READ_TOKEN` | Read-only; adding write would break the watchdog's read-only guarantee |
+| Alert App | Issues on `dogear-alerts` only; widening it would join two trust domains |
+| A personal token | Indistinguishable from the owner, so the route could not trust it; also expires |
+
+The App has **Actions: read and write** (the permission the dispatch endpoint needs) plus the
+automatic Metadata: read, on `dogear` only; no webhook, no events. Tokens last one hour.
+`Actions: write` is GitHub's narrowest choice and also allows cancelling, rerunning, deleting
+runs and logs, and enabling or disabling workflows. It can't change code, read secrets, or
+(without Deployments: write) approve a deployment.
+
+**If the key leaked**, its holder could start the two automated runs at any time, which can only
+restage next week from approved data or publish the saved proof after the rollover; start
+workflows that then fail or wait for the owner; or disrupt publication by cancelling runs or
+disabling workflows. They could not publish other content or change code. Respond by suspending the App, then
+checking for disabled workflows and cancelled runs.
+
+**Deployment** (each step needs the owner's go-ahead):
+
+1. Codex review of the commit.
+2. Owner creates the App (name, permission and settings above; "Only on this account"), installs
+   it on `dogear` only, and generates one key. The login must be exactly
+   `archievalmariano-dogear-dispatch[bot]`: if the name is taken, change it in the three workflow
+   files, `src/dispatch.js` and `tests/test_route.py` before merging.
+3. Push, PR, CI, owner's workflow review, merge. Live behaviour is unchanged: no such actor exists yet.
+4. Deploy from `hosting/dogear-dispatcher` as committed (inert), checking in the log that only the
+   `dogear-dispatcher` Worker and its four crons were created. Owner converts the key to PKCS#8 and
+   sets the three secrets with `wrangler secret put`, then deletes the local key files.
+5. Rehearse on a **Friday only**: before 11:10, `wrangler deploy --var DISPATCH_ENABLED:true` (target
+   stays `staging`). Expect one run by the App whose route line reads
+   `route: staging stage-next -> staging (unattended=1)`. GitHub's cron still stages production.
+   Redeploy the committed, inert config the same day: a staging promote on Monday would raise the
+   watchdog's `WRONG_TARGET`.
+6. A one-line PR sets `DISPATCH_TARGET` `production` and `DISPATCH_ENABLED` `true` (and the config
+   test); merge and deploy. On the first Monday confirm one App run, `unattended=1`, the issue live
+   before 07:00, and later runs no-ops. Friday staging follows.
+
+**Rollback**, fastest first. GitHub's crons, the watchdog and manual recovery work throughout.
+
+1. Suspend the App (GitHub, Settings > Applications): stops it at once, changes nothing else.
+2. Deploy with `DISPATCH_ENABLED` `false`.
+3. Delete the Worker and the App.
+4. Revert the routing commit, only after 1 or 2: an active dispatcher's production runs would
+   otherwise wait at the owner's approval gate, possibly ahead of the scheduled ones.
+
+`PUBLICATION_ENABLED` other than `true` stops **all** automated publication, GitHub's crons included.
 
 ---
 
@@ -874,6 +973,7 @@ tests/             unit tests (+ publish pipeline, manifest, window authority)
 mock/              render/fitcheck, with the device's Noto TTFs vendored (OFL)
 hosting/dogear-site/        Pages advanced-mode Worker + tests
 hosting/dogear-scheduler/   read-only watchdog Worker (§4c) + tests
+hosting/dogear-dispatcher/  starts the stage and promote workflows on time (§4d) + tests; not deployed
 hosting/staging/            pinned Wrangler for staging (S1 reuses GOTO's installed 4.138.0)
 fixtures/                   synthetic staging fixture
 .github/workflows/          dogear-stage.yml, dogear-promote.yml, dogear-correct.yml

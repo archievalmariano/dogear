@@ -2108,6 +2108,30 @@ class PromoteSlotTests(unittest.TestCase):
         rev = regmod.active_revision(self.f.registry(), "2026-11-16")
         self.assertEqual(self.f.store.objects[rev["issueKey"]].data, self.staged)
 
+    def test_the_dispatchers_runs_and_githubs_late_crons_settle_on_one_publication(self):
+        """§4d: staged by the dispatcher (Fri 11:10), staged again by GitHub's cron 16 h late,
+        then every Monday start from both. One revision, of one proof."""
+        self.f.clock.t = at(W2 - dt.timedelta(days=2), 3, 14)
+        self.assertEqual(self.f.run().stage_next(unattended=True).status, "staged")
+        restaged = saved(self.f, "staged/2026-11-16/issue.json")
+        first, second = json.loads(self.staged), json.loads(restaged)
+        changed = [k for k in first if first[k] != second.get(k)]
+        self.assertEqual((changed, first.keys() - second.keys()), (["generatedAt"], set()))  # same issue, new time
+        self.assertEqual(self.promote_at(at(W2, 6, 12)).status, "published")
+        rev = regmod.active_revision(self.f.registry(), "2026-11-16")
+        self.assertEqual(self.f.store.objects[rev["issueKey"]].data, restaged)  # the latest saved proof, exactly
+        after = self.snapshot()
+        for t in (at(W2, 6, 42), at(W2, 7, 41), at(W2, 11, 30), at(W2, 21, 14)):
+            with self.subTest(t.isoformat()):
+                self.assertEqual(self.promote_at(t).status, "noop")
+                self.assertEqual(self.snapshot(), after)
+        self.assertEqual(len(self.f.registry()["weeks"]["2026-11-16"]["revisions"]), 1)
+        # Friday's cron started only now, after publication: it touches next week, not this one.
+        self.f.clock.t = at(W2, 12, 0)
+        self.f.run().stage_next(unattended=True)
+        self.assertEqual(self.f.registry()["current"], "2026-11-16")
+        self.assertEqual(self.f.served_manifest()["issueId"], "dogear-2026-11-16")
+
     def test_sunday_night_runs_touch_only_the_already_published_week(self):
         before = self.snapshot()
         out = self.promote_at(at(W2 - dt.timedelta(days=1), 23, 59))  # Sun 15 Nov, 23:59 Manila

@@ -77,3 +77,6 @@ jobs:
       - name: Scheduler
         working-directory: hosting/dogear-scheduler
         run: node --test test/*.test.js
+      - name: Dispatcher
+        working-directory: hosting/dogear-dispatcher
+        run: node --test test/*.test.js
