@@ -2132,6 +2132,22 @@ class PromoteSlotTests(unittest.TestCase):
         self.assertEqual(self.f.registry()["current"], "2026-11-16")
         self.assertEqual(self.f.served_manifest()["issueId"], "dogear-2026-11-16")
 
+    def test_a_late_restage_replaces_the_previewed_proof_with_approved_changes(self):
+        """§4d: the last valid saved proof publishes, not the first one previewed."""
+        rid = json.loads(saved(self.f, "staged/2026-11-16/provenance.json"))["records"][0]["recordId"]
+        record = next(r for r in self.f.records if r["id"] == rid)
+        changed = dict(record, headline="Revised after the first preview")
+        self.f.edit(rid, headline=changed["headline"],
+                    approval={"by": "E", "on": "2026-11-13", "fingerprint": fingerprint(changed)})
+        self.f.clock.t = at(W2 - dt.timedelta(days=2), 3, 14)
+        self.assertEqual(self.f.run().stage_next(unattended=True).status, "staged")
+        restaged = saved(self.f, "staged/2026-11-16/issue.json")
+        self.assertNotIn(b"Revised after", self.staged)
+        self.assertIn(b"Revised after", restaged)
+        self.assertEqual(self.promote_at(at(W2, 6, 12)).status, "published")
+        rev = regmod.active_revision(self.f.registry(), "2026-11-16")
+        self.assertEqual(self.f.store.objects[rev["issueKey"]].data, restaged)
+
     def test_sunday_night_runs_touch_only_the_already_published_week(self):
         before = self.snapshot()
         out = self.promote_at(at(W2 - dt.timedelta(days=1), 23, 59))  # Sun 15 Nov, 23:59 Manila

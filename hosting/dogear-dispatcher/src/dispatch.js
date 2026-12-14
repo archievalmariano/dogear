@@ -2,25 +2,26 @@
 // workflows on time, because GitHub starts its own crons hours late or not at all.
 //
 // Each slot lists the workflow's automated runs in this week's window and starts one only
-// if none has succeeded or is under way. It keeps no state: GitHub's run list is the
-// record, so an answer lost in transit is settled by the next slot, never by a blind
-// retry. A duplicate is harmless anyway: the publish job serialises publication, promote
+// if none for the same target has succeeded or is under way. It keeps no state: GitHub's
+// run list is the record, so after an answer lost in transit the next slot looks again.
+// This is best effort, not exactly once (a cron delivered twice, or a run not yet listed,
+// can start two). A duplicate is harmless: the publish job serialises publication, promote
 // is a no-op once the week is published, and stage only regenerates next week's proof.
 
 import { fetchBounded } from "../../dogear-scheduler/src/github.js";
 import { appJwt } from "../../dogear-scheduler/src/notify.js";
-import { fridayStart, mondayRollover } from "../../dogear-scheduler/src/time.js";
+import { fridayStart, manilaDate, mondayRollover } from "../../dogear-scheduler/src/time.js";
 
 const REPO = "dogear";
 const API = "https://api.github.com";
-const RUNS = `${API}/repos/archievalmariano/${REPO}/actions/workflows`;
+const ACTIONS = `${API}/repos/archievalmariano/${REPO}/actions`;
 // The App's login. _dogear-publish.yml and the two callers name it too (a test compares them).
 export const DISPATCHER = "archievalmariano-dogear-dispatch[bot]";
 const MAX_BYTES = 4 * 1024 * 1024;
 const TIMEOUT_MS = 15000;
 
-const STAGE = { workflow: "dogear-stage.yml", since: fridayStart };
-const PROMOTE = { workflow: "dogear-promote.yml", since: mondayRollover };
+const STAGE = { workflow: "dogear-stage.yml", job: "stage", since: fridayStart };
+const PROMOTE = { workflow: "dogear-promote.yml", job: "promote", since: mondayRollover };
 export const SLOTS = {
   "10,40 3 * * FRI": STAGE, //   Fri 11:10 and 11:40 PHT
   "40 4 * * FRI": STAGE, //      Fri 12:40 PHT
@@ -31,6 +32,7 @@ export const SLOTS = {
 async function github(fetchImpl, url, bearer, body) {
   const headers = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
     "User-Agent": "dogear-dispatcher", Authorization: `Bearer ${bearer}` };
+  if (body) headers["Content-Type"] = "application/json";
   const init = body ? { method: "POST", body: JSON.stringify(body) } : {};
   const res = await fetchBounded(fetchImpl, url, headers, MAX_BYTES, TIMEOUT_MS, init);
   let json = null;
@@ -59,17 +61,25 @@ async function installationToken(env, fetchImpl, nowMs) {
   return res.json.token;
 }
 
-// The run that makes another start unnecessary, or null. Only automated runs count: a
-// run started by hand may be for staging or one given week, and this list doesn't say.
-// GitHub's crons follow PUBLICATION_TARGET, so they count only for production.
-export function settledBy(runs, target) {
-  return runs.find((r) => (r.actor?.login === DISPATCHER || (target === "production" && r.event === "schedule"))
-    && (r.status === "completed"
-      ? r.conclusion === "success" || r.conclusion === "skipped" // skipped: PUBLICATION_ENABLED is off
-      : r.status !== "waiting")) || null; // waiting: someone's rerun, at the owner's approval
+// Whether a listed run can make another start unnecessary, once its target is known: a first
+// attempt, by GitHub's schedule or this App, that succeeded or is under way. A rerun, a
+// person's run, a skipped run (PUBLICATION_ENABLED was off) and any unknown state never do.
+export function counts(run) {
+  return Number.isSafeInteger(run.id) && run.run_attempt === 1
+    && (run.event === "schedule" || (run.event === "workflow_dispatch" && run.actor?.login === DISPATCHER))
+    && (run.status === "completed" ? run.conclusion === "success"
+      : ["queued", "in_progress", "pending", "requested"].includes(run.status));
 }
 
-export async function dispatch(env, cron, scheduledMs, fetchImpl = fetch) {
+// The run list doesn't show a run's target; its jobs do, as the watchdog reads them: the
+// editorial gate runs for production and is skipped for staging. Null until it is listed.
+export function targetOf(jobs, caller) {
+  const gate = jobs.find((j) => j.name === `${caller} / editorial-gate`);
+  if (!gate) return null;
+  return gate.conclusion === "skipped" ? "staging" : "production";
+}
+
+export async function dispatch(env, cron, scheduledMs, fetchImpl = fetch, nowMs = Date.now()) {
   const slot = Object.hasOwn(SLOTS, cron) ? SLOTS[cron] : null;
   if (!slot) throw new Error(`dogear-dispatcher: unmapped cron ${cron}`);
   if (env.DISPATCH_ENABLED !== "true") return { outcome: "disabled" };
@@ -77,21 +87,33 @@ export async function dispatch(env, cron, scheduledMs, fetchImpl = fetch) {
   if (target !== "staging" && target !== "production") {
     throw new Error("dogear-dispatcher: DISPATCH_TARGET must be staging or production");
   }
+  if (manilaDate(new Date(nowMs)) !== manilaDate(new Date(scheduledMs))) {
+    throw new Error("dogear-dispatcher: this slot was delivered on another day; nothing started");
+  }
   const { workflow } = slot;
-  const token = await installationToken(env, fetchImpl, Date.now());
+  const token = await installationToken(env, fetchImpl, nowMs);
 
   const since = slot.since(new Date(scheduledMs)).toISOString().replace(".000Z", "Z");
   const list = await github(fetchImpl,
-    `${RUNS}/${workflow}/runs?branch=main&per_page=100&created=${encodeURIComponent(`>=${since}`)}`, token);
+    `${ACTIONS}/workflows/${workflow}/runs?branch=main&per_page=100&created=${encodeURIComponent(`>=${since}`)}`, token);
   if (list.status !== 200 || !Array.isArray(list.json?.workflow_runs)) {
     throw new Error(`dogear-dispatcher: listing ${workflow} runs answered ${list.status}`);
   }
-  const settled = settledBy(list.json.workflow_runs, target);
-  if (settled) return { outcome: "not needed", workflow, target, run: settled.id, status: settled.conclusion || settled.status };
-
-  const started = await github(fetchImpl, `${RUNS}/${workflow}/dispatches`, token, { ref: "main", inputs: { target } });
-  if (started.status !== 200 && started.status !== 204) {
-    throw new Error(`dogear-dispatcher: starting ${workflow} answered ${started.status}`);
+  for (const run of list.json.workflow_runs.filter(counts)) {
+    const jobs = await github(fetchImpl, `${ACTIONS}/runs/${run.id}/jobs?per_page=50`, token);
+    if (jobs.status !== 200 || !Array.isArray(jobs.json?.jobs)) {
+      throw new Error(`dogear-dispatcher: listing a run's jobs answered ${jobs.status}`);
+    }
+    if (targetOf(jobs.json.jobs, slot.job) === target) {
+      return { outcome: "not needed", workflow, target, run: run.id, status: run.conclusion || run.status };
+    }
   }
-  return { outcome: "dispatched", workflow, target, run: started.json?.workflow_run_id ?? null };
+
+  const started = await github(fetchImpl, `${ACTIONS}/workflows/${workflow}/dispatches`, token,
+    { ref: "main", inputs: { target } });
+  const run = started.json?.workflow_run_id ?? null; // GitHub's current answer; older ones were an empty 204
+  if (started.status !== 204 && !(started.status === 200 && Number.isSafeInteger(run))) {
+    throw new Error(`dogear-dispatcher: starting ${workflow} answered ${started.status} without a usable receipt`);
+  }
+  return { outcome: "dispatched", workflow, target, run };
 }

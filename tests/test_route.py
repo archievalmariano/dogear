@@ -121,6 +121,7 @@ class DispatcherRouteTests(unittest.TestCase):
         self.assertEqual(route(op="stage-next", caller=STAGE, **self.APP_RUN), ("production-scheduled", "1"))
         self.assertEqual(route(op="promote", caller=PROMOTE, **self.APP_RUN), ("production-scheduled", "1"))
         self.assertEqual(route(target="staging", op="promote", **self.APP_RUN), ("staging", "1"))
+        self.assertEqual(route(target="staging", op="stage-next", caller=STAGE, **self.APP_RUN), ("staging", "1"))
         for op in ("stage-next", "promote"):
             self.assertTrue(asserted("production-scheduled", "1", op=op, **self.APP_RUN))
 
@@ -144,13 +145,24 @@ class DispatcherRouteTests(unittest.TestCase):
                  "a tag": dict(ref="refs/tags/v1"), "a branch": dict(ref="refs/heads/x"), "a fork": dict(repo="x/dogear"),
                  "another event": dict(event="repository_dispatch"), "crossed pair": dict(op="stage-next")}
         for name, change in cases.items():
-            with self.subTest(name):
-                self.assertEqual(route(**dict(self.APP_RUN, **change)), ("FAIL", None))
+            for target in ("production", "staging"):
+                with self.subTest(name, target=target):
+                    self.assertEqual(route(**dict(self.APP_RUN, target=target, **change)), ("FAIL", None))
         for op in OPS:
-            for caller in (STAGE, PROMOTE, OPERATE):
-                if (op, caller) not in (("stage-next", STAGE), ("promote", PROMOTE)):
-                    with self.subTest(op=op, caller=caller):
-                        self.assertEqual(route(op=op, caller=caller, **self.APP_RUN), ("FAIL", None))
+            for caller in (STAGE, PROMOTE, OPERATE, STAGING_OPS):
+                for target in ("production", "staging"):
+                    if (op, caller) not in (("stage-next", STAGE), ("promote", PROMOTE)):
+                        with self.subTest(op=op, caller=caller, target=target):
+                            self.assertEqual(route(op=op, caller=caller, target=target, **self.APP_RUN), ("FAIL", None))
+
+    def test_the_apps_rerun_of_only_the_publish_job_stops_before_its_environment(self):
+        # It reuses attempt 1's route, so the route script can't refuse it: the job's own `if` does.
+        publish = TEXT.split("\n  publish:\n", 1)[1].split("\n    steps:\n", 1)[0]
+        condition = [line for line in publish.splitlines() if line.startswith("    if: ")]
+        self.assertEqual(len(condition), 1)
+        self.assertIn("!cancelled() && (github.run_attempt == 1 || github.triggering_actor != '" + APP + "') && ",
+                      condition[0])
+        self.assertLess(publish.index("    if: "), publish.index("    environment: "))
 
     def test_the_assertion_still_fails_closed_for_the_app(self):
         for change in (dict(attempt="2"), dict(ref="refs/heads/x"), dict(op="correct"), dict(by=OWNER),

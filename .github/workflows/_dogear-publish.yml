@@ -77,17 +77,15 @@ jobs:
           env_name="$TARGET"; unattended=0; automated=0
           if [ "$EVENT" = schedule ]; then automated=1; fi
           if [ "$EVENT" = workflow_dispatch ] && [ "$ACTOR" = "$DISPATCHER" ] && [ "$TRIGGERED_BY" = "$DISPATCHER" ]; then automated=1; fi
-          if [ "$TARGET" = production ] && [ "$automated" = 1 ] && [ "$ATTEMPT" = 1 ] \
+          if [ "$automated" = 1 ] && [ "$ATTEMPT" = 1 ] \
              && [ "$REF" = refs/heads/main ] && [ "$REPO" = archievalmariano/dogear ]; then
             case "$OP|$CALLER" in
               "stage-next|archievalmariano/dogear/.github/workflows/dogear-stage.yml@refs/heads/main"|\
               "promote|archievalmariano/dogear/.github/workflows/dogear-promote.yml@refs/heads/main")
-                env_name=production-scheduled; unattended=1 ;;
+                unattended=1 ;;
             esac
           fi
-          if [ "$TARGET" = staging ] && [ "$automated" = 1 ] && [ "$ATTEMPT" = 1 ] && [ "$REF" = refs/heads/main ]; then
-            case "$OP" in stage-next|promote) unattended=1 ;; esac
-          fi
+          if [ "$unattended" = 1 ] && [ "$TARGET" = production ]; then env_name=production-scheduled; fi
           if [ "$TRIGGERED_BY" = "$DISPATCHER" ] && [ "$unattended" = 0 ]; then
             echo "::error::the dispatcher may only start stage-next or promote, once, on main"; exit 1
           fi
@@ -136,8 +134,10 @@ jobs:
 
   publish:
     needs: [route, editorial-gate]
-    # Staging skips the gate; production runs only after it passed, on its pair.
-    if: ${{ !cancelled() && needs.route.result == 'success' && (inputs.target != 'production' || needs.editorial-gate.result == 'success') }}
+    # Staging skips the gate; production runs only after it passed, on its pair. A rerun of only
+    # this job reuses attempt 1's route, so an App's rerun is stopped here, before an environment
+    # can ask the owner. (A person's rerun of an unattended run fails red in the first step.)
+    if: ${{ !cancelled() && (github.run_attempt == 1 || github.triggering_actor != 'archievalmariano-dogear-dispatch[bot]') && needs.route.result == 'success' && (inputs.target != 'production' || needs.editorial-gate.result == 'success') }}
     runs-on: ubuntu-latest
     environment: ${{ needs.route.outputs.environment }}
     timeout-minutes: 20

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, createVerify } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { dispatch, DISPATCHER, SLOTS } from "../src/dispatch.js";
+import { dispatch as dispatchAt, DISPATCHER, SLOTS } from "../src/dispatch.js";
 import * as entry from "../src/index.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -12,20 +12,27 @@ const ENV = { DISPATCH_ENABLED: "true", DISPATCH_TARGET: "production", DISPATCH_
   DISPATCH_APP_INSTALLATION_ID: "456", DISPATCH_APP_PRIVATE_KEY: PEM };
 const API = "https://api.github.com";
 const ACTIONS = `${API}/repos/archievalmariano/dogear/actions/workflows`;
+// Delivered on time, unless a test says otherwise.
+const dispatch = (env, cron, scheduled, fetchImpl, now = scheduled + 20000) => dispatchAt(env, cron, scheduled, fetchImpl, now);
 const FRI = ["10,40 3 * * FRI", Date.parse("2026-12-18T03:10:00Z")];
 const MON = ["10,40 22 * * SUN", Date.parse("2026-12-20T22:10:00Z")];
 
 const bot = (over = {}) => ({ id: 1, event: "workflow_dispatch", actor: { login: DISPATCHER }, status: "completed",
-  conclusion: "success", ...over });
+  conclusion: "success", run_attempt: 1, ...over });
 const cron = (over = {}) => bot({ id: 2, event: "schedule", actor: { login: "archievalmariano" }, ...over });
 const person = (over = {}) => bot({ id: 3, actor: { login: "archievalmariano" }, ...over });
 
-function fake({ runs = [], token = [201, { token: "ghs_x" }], list = [200, { workflow_runs: runs }],
+// The jobs of a run for a target, as GitHub lists them: the gate is skipped for staging.
+const jobsFor = (target) => ["stage", "promote"].map((caller) => ({ name: `${caller} / editorial-gate`,
+  status: "completed", conclusion: target === "staging" ? "skipped" : "success" }));
+
+function fake({ runs = [], jobs = [200, { jobs: jobsFor("production") }], token = [201, { token: "ghs_x" }], list = [200, { workflow_runs: runs }],
   start = [204, null] } = {}) {
   const calls = [];
   const fetchImpl = async (url, init) => {
     calls.push({ url, method: init.method || "GET", headers: init.headers, body: init.body && JSON.parse(init.body) });
-    const [status, json] = url.endsWith("/access_tokens") ? token : url.endsWith("/dispatches") ? start : list;
+    const [status, json] = url.endsWith("/access_tokens") ? token : url.endsWith("/dispatches") ? start
+      : url.includes("/jobs?") ? jobs : list;
     if (status === "throw") throw new TypeError("network");
     return new Response(json === null ? null : JSON.stringify(json), { status });
   };
@@ -43,6 +50,7 @@ test("a Friday slot with no run starts exactly one stage run, and sends nothing 
   ]);
   assert.deepEqual(g.calls[0].body, { repositories: ["dogear"], permissions: { actions: "write" } });
   assert.deepEqual(g.calls[2].body, { ref: "main", inputs: { target: "production" } }); // never a week
+  assert.deepEqual(g.calls.map((c) => c.headers["Content-Type"]), ["application/json", undefined, "application/json"]);
 });
 
 test("a Monday slot looks from the 06:00 rollover and starts promote", async () => {
@@ -63,7 +71,7 @@ test("the App key signs only the token exchange; the token goes everywhere else"
 });
 
 test("an automated run that succeeded or is under way means no second start", async () => {
-  for (const run of [bot(), cron(), bot({ conclusion: "skipped" }), ...["queued", "in_progress", "pending", "requested"]
+  for (const run of [bot(), cron(), ...["queued", "in_progress", "pending", "requested"]
     .flatMap((status) => [bot({ status, conclusion: null }), cron({ status, conclusion: null })])]) {
     const g = fake({ runs: [run] });
     assert.equal((await dispatch(ENV, ...MON, g.fetchImpl)).outcome, "not needed", JSON.stringify(run));
@@ -71,10 +79,13 @@ test("an automated run that succeeded or is under way means no second start", as
   }
 });
 
-test("a failed, cancelled, waiting or personal run does not stop the next slot", async () => {
+test("a failed, skipped, waiting, repeated, unreadable or personal run does not stop the next slot", async () => {
   for (const run of [bot({ conclusion: "failure" }), cron({ conclusion: "cancelled" }), cron({ conclusion: "timed_out" }),
     cron({ status: "waiting", conclusion: null }), person(), person({ status: "in_progress", conclusion: null }),
-    bot({ actor: null }), bot({ actor: { login: "other[bot]" } })]) {
+    bot({ actor: null }), bot({ actor: { login: "other[bot]" } }), bot({ conclusion: "skipped" }),
+    cron({ conclusion: "skipped" }), bot({ run_attempt: 2 }), cron({ run_attempt: 2, status: "queued", conclusion: null }),
+    bot({ event: "push" }), bot({ status: undefined, conclusion: null }), bot({ status: "new", conclusion: null }),
+    bot({ id: "1/../2" })]) {
     const g = fake({ runs: [run] });
     assert.equal((await dispatch(ENV, ...MON, g.fetchImpl)).outcome, "dispatched", JSON.stringify(run));
     assert.equal(g.starts().length, 1);
@@ -86,10 +97,30 @@ test("a success anywhere in the list wins over a later failure", async () => {
   assert.equal((await dispatch(ENV, ...MON, g.fetchImpl)).outcome, "not needed");
 });
 
-test("a staging rehearsal ignores GitHub's (production) crons and asks for staging", async () => {
-  const g = fake({ runs: [cron()] });
-  assert.equal((await dispatch({ ...ENV, DISPATCH_TARGET: "staging" }, ...FRI, g.fetchImpl)).outcome, "dispatched");
-  assert.deepEqual(g.starts()[0].body.inputs, { target: "staging" });
+test("a run for the other target, or one whose target isn't known yet, never counts", async () => {
+  for (const [target, other] of [["production", "staging"], ["staging", "production"]]) {
+    for (const run of [bot(), cron(), bot({ status: "in_progress", conclusion: null })]) {
+      for (const jobs of [jobsFor(other), [], [{ name: "x / editorial-gate", conclusion: "success" }]]) {
+        const g = fake({ runs: [run], jobs: [200, { jobs }] });
+        assert.equal((await dispatch({ ...ENV, DISPATCH_TARGET: target }, ...FRI, g.fetchImpl)).outcome, "dispatched");
+        assert.deepEqual(g.starts()[0].body.inputs, { target });
+      }
+      const g = fake({ runs: [run], jobs: [200, { jobs: jobsFor(target) }] });
+      assert.equal((await dispatch({ ...ENV, DISPATCH_TARGET: target }, ...FRI, g.fetchImpl)).outcome, "not needed");
+    }
+  }
+});
+
+test("a slot delivered on another Manila day sends nothing; later the same day still works", async () => {
+  for (const [cronExpr, scheduled] of [FRI, MON]) {
+    const g = fake();
+    for (const days of [1, 7, -1]) {
+      await assert.rejects(dispatch(ENV, cronExpr, scheduled, g.fetchImpl, scheduled + days * 86400000), /another day/);
+    }
+    assert.equal(g.calls.length, 0);
+    await dispatch(ENV, cronExpr, scheduled, g.fetchImpl, scheduled + 3 * 3600000);
+    assert.equal(g.starts().length, 1);
+  }
 });
 
 test("disabled, or a bad target or cron, sends nothing at all", async () => {
@@ -118,7 +149,8 @@ test("bad credentials fail before any request, without echoing them", async () =
 
 test("a refused token or an unreadable run list never starts a run", async () => {
   for (const answers of [{ token: [403, {}] }, { token: [201, {}] }, { token: ["throw"] }, { list: [500, {}] },
-    { list: [200, {}] }, { list: [200, null] }, { list: ["throw"] }]) {
+    { list: [200, {}] }, { list: [200, null] }, { list: ["throw"] }, { runs: [bot()], jobs: [404, {}] },
+    { runs: [bot()], jobs: [200, {}] }, { runs: [bot()], jobs: ["throw"] }]) {
     const g = fake(answers);
     await assert.rejects(dispatch(ENV, ...FRI, g.fetchImpl));
     assert.equal(g.starts().length, 0, JSON.stringify(answers));
@@ -126,7 +158,8 @@ test("a refused token or an unreadable run list never starts a run", async () =>
 });
 
 test("a refused or lost start is reported and never retried in the same slot", async () => {
-  for (const start of [[403, {}], [422, {}], [500, {}], [302, null], ["throw"]]) {
+  for (const start of [[403, {}], [422, {}], [500, {}], [302, null], ["throw"], [200, null], [200, {}],
+    [200, { workflow_run_id: "7" }]]) {
     const g = fake({ start });
     await assert.rejects(dispatch(ENV, ...FRI, g.fetchImpl));
     assert.equal(g.starts().length, 1);
@@ -142,7 +175,7 @@ test("a start whose answer was lost is found by the next slot, not repeated", as
 test("the handler rejects on failure, logs one line without secrets, and there is no HTTP handler", async (t) => {
   const lines = [];
   t.mock.method(console, "log", (line) => lines.push(line));
-  await assert.rejects(entry.default.scheduled({ cron: FRI[0], scheduledTime: FRI[1] }, { ...ENV, DISPATCH_APP_PRIVATE_KEY: "SECRETISH" }));
+  await assert.rejects(entry.default.scheduled({ cron: FRI[0], scheduledTime: Date.now() }, { ...ENV, DISPATCH_APP_PRIVATE_KEY: "SECRETISH" }));
   await entry.default.scheduled({ cron: FRI[0], scheduledTime: FRI[1] }, { ...ENV, DISPATCH_ENABLED: "false" });
   assert.deepEqual(lines.map((l) => JSON.parse(l).level), ["error", "info"]);
   assert.ok(!lines.join().includes("SECRETISH"));
@@ -175,7 +208,7 @@ test("the shipped configuration is inert, private, and matches the slots and the
   assert.equal(config.workers_dev, false);
   assert.equal(config.preview_urls, false);
   assert.equal(config.routes, undefined);
-  for (const [name, count] of [["_dogear-publish.yml", 2], ["dogear-stage.yml", 1], ["dogear-promote.yml", 1]]) {
+  for (const [name, count] of [["_dogear-publish.yml", 3], ["dogear-stage.yml", 1], ["dogear-promote.yml", 1]]) {
     const text = readFileSync(new URL(`../../../.github/workflows/${name}`, import.meta.url), "utf8");
     assert.equal(text.split(DISPATCHER).length - 1, count, name);
   }

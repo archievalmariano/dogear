@@ -330,7 +330,8 @@ CLEAR, 15 October 2026). **Not enabled by this code:** the owner creates the
   later runs), but still stops a publication before anything is written (exit 8).
 - **Affinity (final).** An affinity change after Friday does not invalidate the
   Friday proof: Monday publishes that frozen, reviewed issue if every other check
-  passes, and the change takes effect from the next staging cycle.
+  passes, and the change takes effect from the next staging cycle. The proof is the last
+  valid one saved: a late Friday run stages again and picks up such changes (§4d).
 - **The hold.** `hold` writes only the hold, through a hold-only path that reads
   no issue object, provenance or eligibility (so it works when those are what is
   broken), re-proving before every attempt that nothing else changes. It is the
@@ -470,10 +471,12 @@ about a minute over the same weeks (Cloudflare documents no guarantee).
 
 **What it does.** At each slot in §4's table it lists the workflow's automated runs since
 Friday 00:00 or Monday 06:00 Manila and, unless one succeeded or is under way, sends one
-`workflow_dispatch` (`ref: main`, `target`, never a week). It builds, validates, stages and
-publishes nothing, reads no proof, and has no storage and no public URL. A failed run is started
-again by the next slot, so at most three starts a week; a held week therefore shows up to three
-red runs. The watchdog is unchanged and neither Worker calls the other; the dispatcher's bundle
+`workflow_dispatch` (`ref: main`, `target`, never a week). Only a first attempt for the same target
+counts; the target is read from the run's jobs, as the watchdog does. It builds, validates, stages
+and publishes nothing, reads no proof, and has no storage and no public URL. Each workflow gets
+three scheduled chances a week, best effort rather than exactly once: a slot delivered twice, or a
+run GitHub hasn't listed yet, can start a duplicate. A failed run is started again by the next slot,
+so a held week usually shows three red runs. A slot delivered on another Manila day starts nothing. The watchdog is unchanged and neither Worker calls the other; the dispatcher's bundle
 includes three of the watchdog's source files (bounded fetch, App JWT, Manila calendar).
 
 **Identity.** GitHub records the owner as the actor of manual runs, of personal tokens and of
@@ -482,26 +485,35 @@ dispatcher therefore has its own GitHub App, `archievalmariano-dogear-dispatch`,
 accepts a dispatch as automated only when both `github.actor` and `github.triggering_actor`
 are that App. Nothing else about §4b changes: the same two op and workflow pairs, first attempt,
 `main`, the same environment, and the same unattended rules (only the saved Friday proof
-publishes; anything else holds). A person's dispatch still waits for the owner. Any other run
-the App starts or reruns through the publisher **fails at the route**, so it never sits at the
-approval gate. `PUBLICATION_ENABLED` stops the App's runs exactly as it stops scheduled ones.
+publishes; anything else holds). The same pairs apply to staging. A person's dispatch still waits
+for the owner. Any other run the App starts or reruns through the publisher **fails at the route**,
+or, if it reruns only the publish job, is skipped by that job's condition; it never sits at the
+approval gate. (The editorial gate doesn't wait for the route: the watchdog reads a skipped gate as
+a staging run. It prints only pass or fail and counts.) `PUBLICATION_ENABLED` stops the App's runs exactly as it stops scheduled ones.
 
 **Duplicates.**
 
 | Case | Outcome |
 |---|---|
 | Dispatcher and GitHub's cron both start | The publish job's group runs one at a time; the second promote is a no-op |
-| GitHub's cron arrives hours after publication | No-op that writes nothing |
-| GitHub's Friday cron arrives after the dispatcher staged | Next week is staged again: same content if the inputs are the same, but a new `generatedAt` and so a new hash. An editorial change merged in between is picked up. Existing behaviour |
-| The dispatch's answer is lost | No retry in that slot; the next one finds the run |
+| GitHub's cron arrives hours after publication | No-op: it publishes nothing, though it may settle an earlier transaction's record |
+| GitHub's Friday cron arrives after the dispatcher staged | Next week is staged again, with a new `generatedAt` and so a new hash. **The last valid saved proof is the one that publishes, so the first preview isn't frozen:** an approved editorial or affinity change merged in between is picked up. Check the preview again after the late run. Existing behaviour, now routine |
+| The dispatch's answer is lost | No retry in that slot; the next one looks again, and at worst starts a duplicate |
 | Two runs at once on different state | The publication-data push lease and the registry's conditional write refuse the loser |
-| A queued publish job replaced by a newer one | GitHub cancels the older pending one; the newer does the same work |
+| A queued publish job replaced by a newer one | GitHub keeps one pending job per group and cancels the older. For two promotes the result is the same. **But a pending `operate hold` can be replaced by an automated promote, which then publishes** |
+
+So for an urgent hold near a slot: set `PUBLICATION_ENABLED` to something other than `true`, deal with
+any automated run already started, run the hold, confirm `hold` in `publication.json`, then re-enable.
 
 **GitHub's crons stay, all of them.** They are an independent fallback that costs nothing, and
 the watchdog's Friday and daily checks accept only `schedule` events, so removing them would
 raise an alert every Friday and every day. For the same reason, a *late* GitHub cron still raises
 `STAGE_RUN_MISSING` (Friday) or `SCHEDULE_DROPPED` (daily) when the dispatcher has already done
-the work; Monday's check accepts dispatched runs. Reconsider Friday's cron only after four good
+the work; Monday's check accepts dispatched runs. What else the unchanged watchdog does with the App's runs: a failed App promote shows on Monday
+(`MONDAY_HELD`); a failed App *stage* doesn't show on Friday at all (the alert is about GitHub's cron,
+or none), only in GitHub's run list; and a newer GitHub run cancelled while queued can raise
+`MONDAY_UNVERIFIED` although the issue is live (§4's first limitation). Check the served issue and
+the run itself before acting. Reconsider Friday's cron only after four good
 weekly cycles and a separate, reviewed watchdog change. Keep the daily catch-up regardless.
 
 **Permissions.** One new credential: the App's key, held only as a Cloudflare Worker secret.
@@ -531,28 +543,39 @@ checking for disabled workflows and cancelled runs.
    it on `dogear` only, and generates one key. The login must be exactly
    `archievalmariano-dogear-dispatch[bot]`: if the name is taken, change it in the three workflow
    files, `src/dispatch.js` and `tests/test_route.py` before merging.
-3. Push, PR, CI, owner's workflow review, merge. Live behaviour is unchanged: no such actor exists yet.
+3. Push, PR, CI, owner's workflow review, merge. Nothing starts: the App exists but its key is not
+   yet in any Worker.
 4. Deploy from `hosting/dogear-dispatcher` as committed (inert), checking in the log that only the
    `dogear-dispatcher` Worker and its four crons were created. Owner converts the key to PKCS#8 and
    sets the three secrets with `wrangler secret put`, then deletes the local key files.
 5. Rehearse on a **Friday only**: before 11:10, `wrangler deploy --var DISPATCH_ENABLED:true` (target
-   stays `staging`). Expect one run by the App whose route line reads
-   `route: staging stage-next -> staging (unattended=1)`. GitHub's cron still stages production.
+   stays `staging`). It passes only if the App's run is green, its route line reads
+   `route: staging stage-next -> staging (unattended=1)`, its result is `staged: stage-next`, and the
+   proof is saved in the staging publication data. GitHub's cron still stages production.
    Redeploy the committed, inert config the same day: a staging promote on Monday would raise the
    watchdog's `WRONG_TARGET`.
 6. A one-line PR sets `DISPATCH_TARGET` `production` and `DISPATCH_ENABLED` `true` (and the config
-   test); merge and deploy. On the first Monday confirm one App run, `unattended=1`, the issue live
-   before 07:00, and later runs no-ops. Friday staging follows.
+   test). Before deploying for a Monday, confirm that week's production proof is saved, valid and
+   generated inside its window: without one, an unattended Monday correctly places an audited hold.
+   Merge and deploy. On the first Monday confirm from the exact run: App actor, `unattended=1`, green,
+   `published`; then the served issue against the saved proof, and later runs no-ops.
 
-**Rollback**, fastest first. GitHub's crons, the watchdog and manual recovery work throughout.
+**Rollback (the dispatcher only).** GitHub's crons, the watchdog and manual recovery keep working.
 
-1. Suspend the App (GitHub, Settings > Applications): stops it at once, changes nothing else.
-2. Deploy with `DISPATCH_ENABLED` `false`.
-3. Delete the Worker and the App.
-4. Revert the routing commit, only after 1 or 2: an active dispatcher's production runs would
-   otherwise wait at the owner's approval gate, possibly ahead of the scheduled ones.
+1. Stop new starts: suspend the App (GitHub, Settings > Applications; immediate), or deploy with
+   `DISPATCH_ENABLED` `false`. Enough on its own. **Runs GitHub has already accepted still finish.**
+2. To remove it: wait for or account for the App's unfinished runs and any `pending.json` in the
+   publication data, then revert the routing commit, then delete the Worker and the App. Never revert
+   the routing while the dispatcher is active: its runs would wait at the owner's approval gate.
 
-`PUBLICATION_ENABLED` other than `true` stops **all** automated publication, GitHub's crons included.
+**Emergency stop (all automated publication).** Stopping the dispatcher is not enough:
+
+1. Set `PUBLICATION_ENABLED` to something other than `true`. It blocks new automated runs, GitHub's
+   crons included, but is read only when a run starts: one already past it can still publish.
+2. Inspect every unfinished stage and promote run. Cancel one only before its Publish step; after
+   that, let it finish, or check `pending.json` and reconcile.
+3. Publication is stopped only when no automated run is unfinished and `publication.json` shows the
+   expected week. Then use `operate hold` if the week must not publish after re-enabling.
 
 ---
 
