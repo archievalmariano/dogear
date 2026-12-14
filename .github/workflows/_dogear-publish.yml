@@ -16,16 +16,17 @@
 #   production-scheduled  deployment branch main only; NO reviewer: the unattended
 #                   Friday stage-next and Monday promote (PUBLISHING §4b). Its own,
 #                   separately revocable credentials, of the same scopes as production.
-#                   The `route` job below sends only a first-attempt scheduled run on main,
-#                   from dogear-stage.yml (stage-next) or dogear-promote.yml (promote), here.
+#                   The `route` job below sends only a first-attempt automated run on main
+#                   (a schedule event, or the dogear-dispatcher App's dispatch, §4d), from
+#                   dogear-stage.yml (stage-next) or dogear-promote.yml (promote), here.
 #                   GitHub does not restrict which workflow or event on main may name
 #                   this environment: every workflow on main is inside its trust
 #                   boundary, which the main ruleset, owner review of workflow changes
 #                   and tests/test_hosting.py RoutingBoundaryTests hold (PUBLISHING §4b).
 # The bucket, host, mode, dataset and policy are not variables: `--target` fixes them.
-# PUBLICATION_ENABLED=true (G10) gates only the SCHEDULED stage and promote jobs; a manual
-# workflow_dispatch of an enabled workflow runs regardless. Until approval, safety also
-# rests on those workflows staying disabled in the repository's Actions settings.
+# PUBLICATION_ENABLED=true (G10) gates only the automated (scheduled, or dispatched by the
+# dogear-dispatcher App) stage and promote jobs; a person's workflow_dispatch of an enabled
+# workflow runs regardless. Until approval, safety also rests on those workflows staying disabled in the repository's Actions settings.
 name: dogear publish (reusable)
 
 on:
@@ -45,9 +46,12 @@ permissions:
 jobs:
   # No environment, no secrets: which environment the publish job may use, and whether
   # it runs unattended. Unattended production (no reviewer) only for a FIRST-attempt
-  # schedule event on main of this repository, from exactly dogear-stage.yml with
-  # stage-next or dogear-promote.yml with promote. Anything else is the reviewed
-  # production environment (reruns, workflow_dispatch, every operate op), or fails.
+  # automated run on main of this repository, from exactly dogear-stage.yml with
+  # stage-next or dogear-promote.yml with promote. Automated = a schedule event, or a
+  # workflow_dispatch whose actor is the dogear-dispatcher App (§4d), an identity no
+  # person or personal token has. Anything else is the reviewed production environment
+  # (reruns, a person's workflow_dispatch, every operate op), or fails. Whatever else the
+  # App starts or reruns fails here, so it can never wait at the owner's approval.
   route:
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -65,19 +69,25 @@ jobs:
           REF: ${{ github.ref }}
           CALLER: ${{ github.workflow_ref }}
           REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERED_BY: ${{ github.triggering_actor }}
+          DISPATCHER: "archievalmariano-dogear-dispatch[bot]"
         run: |
           case "$TARGET" in staging|production) ;; *) echo "::error::bad target"; exit 1 ;; esac
-          env_name="$TARGET"; unattended=0
-          if [ "$TARGET" = production ] && [ "$EVENT" = schedule ] && [ "$ATTEMPT" = 1 ] \
+          env_name="$TARGET"; unattended=0; automated=0
+          if [ "$EVENT" = schedule ]; then automated=1; fi
+          if [ "$EVENT" = workflow_dispatch ] && [ "$ACTOR" = "$DISPATCHER" ] && [ "$TRIGGERED_BY" = "$DISPATCHER" ]; then automated=1; fi
+          if [ "$automated" = 1 ] && [ "$ATTEMPT" = 1 ] \
              && [ "$REF" = refs/heads/main ] && [ "$REPO" = archievalmariano/dogear ]; then
             case "$OP|$CALLER" in
               "stage-next|archievalmariano/dogear/.github/workflows/dogear-stage.yml@refs/heads/main"|\
               "promote|archievalmariano/dogear/.github/workflows/dogear-promote.yml@refs/heads/main")
-                env_name=production-scheduled; unattended=1 ;;
+                unattended=1 ;;
             esac
           fi
-          if [ "$TARGET" = staging ] && [ "$EVENT" = schedule ] && [ "$ATTEMPT" = 1 ] && [ "$REF" = refs/heads/main ]; then
-            case "$OP" in stage-next|promote) unattended=1 ;; esac
+          if [ "$unattended" = 1 ] && [ "$TARGET" = production ]; then env_name=production-scheduled; fi
+          if [ "$TRIGGERED_BY" = "$DISPATCHER" ] && [ "$unattended" = 0 ]; then
+            echo "::error::the dispatcher may only start stage-next or promote, once, on main"; exit 1
           fi
           echo "environment=$env_name" >> "$GITHUB_OUTPUT"
           echo "unattended=$unattended" >> "$GITHUB_OUTPUT"
@@ -124,8 +134,10 @@ jobs:
 
   publish:
     needs: [route, editorial-gate]
-    # Staging skips the gate; production runs only after it passed, on its pair.
-    if: ${{ !cancelled() && needs.route.result == 'success' && (inputs.target != 'production' || needs.editorial-gate.result == 'success') }}
+    # Staging skips the gate; production runs only after it passed, on its pair. A rerun of only
+    # this job reuses attempt 1's route, so an App's rerun is stopped here, before an environment
+    # can ask the owner. (A person's rerun of an unattended run fails red in the first step.)
+    if: ${{ !cancelled() && (github.run_attempt == 1 || github.triggering_actor != 'archievalmariano-dogear-dispatch[bot]') && needs.route.result == 'success' && (inputs.target != 'production' || needs.editorial-gate.result == 'success') }}
     runs-on: ubuntu-latest
     environment: ${{ needs.route.outputs.environment }}
     timeout-minutes: 20
@@ -146,8 +158,14 @@ jobs:
           EVENT: ${{ github.event_name }}
           ATTEMPT: ${{ github.run_attempt }}
           REF: ${{ github.ref }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERED_BY: ${{ github.triggering_actor }}
+          DISPATCHER: "archievalmariano-dogear-dispatch[bot]"
         run: |
           fail() { echo "::error::$1"; exit 1; }
+          automated=0
+          if [ "$EVENT" = schedule ]; then automated=1; fi
+          if [ "$EVENT" = workflow_dispatch ] && [ "$ACTOR" = "$DISPATCHER" ] && [ "$TRIGGERED_BY" = "$DISPATCHER" ]; then automated=1; fi
           case "$ENVIRONMENT" in staging|production|production-scheduled) ;; *) fail "unknown environment" ;; esac
           case "$UNATTENDED" in 0|1) ;; *) fail "bad unattended flag" ;; esac
           case "$TARGET:$ENVIRONMENT" in
@@ -155,7 +173,7 @@ jobs:
             *) fail "the environment does not match the target" ;;
           esac
           if [ "$ENVIRONMENT" = production-scheduled ]; then
-            [ "$EVENT" = schedule ] || fail "unattended production needs a schedule event"
+            [ "$automated" = 1 ] || fail "unattended production needs a schedule event or the dispatcher"
             [ "$ATTEMPT" = 1 ] || fail "unattended production never runs on a rerun"
             [ "$REF" = refs/heads/main ] || fail "unattended production runs only on main"
             [ "$UNATTENDED" = 1 ] || fail "production-scheduled without the unattended flag"
@@ -164,7 +182,7 @@ jobs:
             fail "reviewed production never runs unattended"
           fi
           if [ "$UNATTENDED" = 1 ]; then
-            [ "$EVENT" = schedule ] && [ "$ATTEMPT" = 1 ] && [ "$REF" = refs/heads/main ] || fail "unattended outside a first-attempt schedule on main"
+            [ "$automated" = 1 ] && [ "$ATTEMPT" = 1 ] && [ "$REF" = refs/heads/main ] || fail "unattended outside a first-attempt automated run on main"
           fi
           echo "route asserted: $TARGET -> $ENVIRONMENT"
 
