@@ -510,7 +510,8 @@ the watchdog's Friday and daily checks accept only `schedule` events, so removin
 raise an alert every Friday and every day. For the same reason, a *late* GitHub cron still raises
 `STAGE_RUN_MISSING` (Friday) or `SCHEDULE_DROPPED` (daily) when the dispatcher has already done
 the work; Monday's check accepts dispatched runs. What else the unchanged watchdog does with the App's runs: a failed App promote shows on Monday
-(`MONDAY_HELD`); a failed App *stage* doesn't show on Friday at all (the alert is about GitHub's cron,
+if it is still the newest run (`MONDAY_HELD` while the previous issue is served, `MONDAY_UNVERIFIED`
+if this week's already is); a failed App *stage* doesn't show on Friday at all (the alert is about GitHub's cron,
 or none), only in GitHub's run list; and a newer GitHub run cancelled while queued can raise
 `MONDAY_UNVERIFIED` although the issue is live (§4's first limitation). Check the served issue and
 the run itself before acting. Reconsider Friday's cron only after four good
@@ -558,7 +559,9 @@ checking for disabled workflows and cancelled runs.
    test). Before deploying for a Monday, confirm that week's production proof is saved, valid and
    generated inside its window: without one, an unattended Monday correctly places an audited hold.
    Merge and deploy. On the first Monday confirm from the exact run: App actor, `unattended=1`, green,
-   `published`; then the served issue against the saved proof, and later runs no-ops.
+   `published`; then the served issue against the saved proof, and later runs no-ops. If a GitHub cron
+   published first, the issue is fine but the App's production path stays unconfirmed until a later
+   Monday when it publishes.
 
 **Rollback (the dispatcher only).** GitHub's crons, the watchdog and manual recovery keep working.
 

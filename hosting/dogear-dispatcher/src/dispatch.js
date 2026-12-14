@@ -61,22 +61,28 @@ async function installationToken(env, fetchImpl, nowMs) {
   return res.json.token;
 }
 
+const ACTIVE = ["queued", "in_progress", "pending", "requested"];
+const isId = (id) => Number.isSafeInteger(id) && id > 0;
+
 // Whether a listed run can make another start unnecessary, once its target is known: a first
 // attempt, by GitHub's schedule or this App, that succeeded or is under way. A rerun, a
 // person's run, a skipped run (PUBLICATION_ENABLED was off) and any unknown state never do.
 export function counts(run) {
-  return Number.isSafeInteger(run.id) && run.run_attempt === 1
+  return isId(run.id) && run.run_attempt === 1
     && (run.event === "schedule" || (run.event === "workflow_dispatch" && run.actor?.login === DISPATCHER))
     && (run.status === "completed" ? run.conclusion === "success"
-      : ["queued", "in_progress", "pending", "requested"].includes(run.status));
+      : ACTIVE.includes(run.status));
 }
 
 // The run list doesn't show a run's target; its jobs do, as the watchdog reads them: the
-// editorial gate runs for production and is skipped for staging. Null until it is listed.
+// editorial gate runs for production and is skipped for staging. Null until that is clear.
 export function targetOf(jobs, caller) {
   const gate = jobs.find((j) => j.name === `${caller} / editorial-gate`);
-  if (!gate) return null;
-  return gate.conclusion === "skipped" ? "staging" : "production";
+  if (gate?.status === "completed") {
+    if (gate.conclusion === "skipped") return "staging";
+    return ["success", "failure", "cancelled", "timed_out"].includes(gate.conclusion) ? "production" : null;
+  }
+  return gate && ACTIVE.includes(gate.status) ? "production" : null;
 }
 
 export async function dispatch(env, cron, scheduledMs, fetchImpl = fetch, nowMs = Date.now()) {
@@ -101,18 +107,19 @@ export async function dispatch(env, cron, scheduledMs, fetchImpl = fetch, nowMs 
   }
   for (const run of list.json.workflow_runs.filter(counts)) {
     const jobs = await github(fetchImpl, `${ACTIONS}/runs/${run.id}/jobs?per_page=50`, token);
+    if (jobs.status === 404) continue; // deleted since it was listed
     if (jobs.status !== 200 || !Array.isArray(jobs.json?.jobs)) {
       throw new Error(`dogear-dispatcher: listing a run's jobs answered ${jobs.status}`);
     }
     if (targetOf(jobs.json.jobs, slot.job) === target) {
-      return { outcome: "not needed", workflow, target, run: run.id, status: run.conclusion || run.status };
+      return { outcome: "not needed", workflow, target, run: run.id, status: run.status === "completed" ? "success" : run.status };
     }
   }
 
   const started = await github(fetchImpl, `${ACTIONS}/workflows/${workflow}/dispatches`, token,
     { ref: "main", inputs: { target } });
   const run = started.json?.workflow_run_id ?? null; // GitHub's current answer; older ones were an empty 204
-  if (started.status !== 204 && !(started.status === 200 && Number.isSafeInteger(run))) {
+  if (started.status !== 204 && !(started.status === 200 && isId(run))) {
     throw new Error(`dogear-dispatcher: starting ${workflow} answered ${started.status} without a usable receipt`);
   }
   return { outcome: "dispatched", workflow, target, run };

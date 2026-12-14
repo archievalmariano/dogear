@@ -85,7 +85,7 @@ test("a failed, skipped, waiting, repeated, unreadable or personal run does not 
     bot({ actor: null }), bot({ actor: { login: "other[bot]" } }), bot({ conclusion: "skipped" }),
     cron({ conclusion: "skipped" }), bot({ run_attempt: 2 }), cron({ run_attempt: 2, status: "queued", conclusion: null }),
     bot({ event: "push" }), bot({ status: undefined, conclusion: null }), bot({ status: "new", conclusion: null }),
-    bot({ id: "1/../2" })]) {
+    bot({ id: "1/../2" }), bot({ id: -1 })]) {
     const g = fake({ runs: [run] });
     assert.equal((await dispatch(ENV, ...MON, g.fetchImpl)).outcome, "dispatched", JSON.stringify(run));
     assert.equal(g.starts().length, 1);
@@ -100,7 +100,9 @@ test("a success anywhere in the list wins over a later failure", async () => {
 test("a run for the other target, or one whose target isn't known yet, never counts", async () => {
   for (const [target, other] of [["production", "staging"], ["staging", "production"]]) {
     for (const run of [bot(), cron(), bot({ status: "in_progress", conclusion: null })]) {
-      for (const jobs of [jobsFor(other), [], [{ name: "x / editorial-gate", conclusion: "success" }]]) {
+      for (const jobs of [jobsFor(other), [], [{ name: "x / editorial-gate", status: "completed", conclusion: "success" }],
+        [{ name: "stage / editorial-gate" }], [{ name: "stage / editorial-gate", status: "new", conclusion: null }],
+        [{ name: "stage / editorial-gate", status: "completed", conclusion: null }]]) {
         const g = fake({ runs: [run], jobs: [200, { jobs }] });
         assert.equal((await dispatch({ ...ENV, DISPATCH_TARGET: target }, ...FRI, g.fetchImpl)).outcome, "dispatched");
         assert.deepEqual(g.starts()[0].body.inputs, { target });
@@ -109,6 +111,20 @@ test("a run for the other target, or one whose target isn't known yet, never cou
       assert.equal((await dispatch({ ...ENV, DISPATCH_TARGET: target }, ...FRI, g.fetchImpl)).outcome, "not needed");
     }
   }
+});
+
+test("a run deleted since it was listed is passed over, and later ones still count", async () => {
+  const g = fake({ runs: [bot({ id: 5 }), cron({ id: 6 })] });
+  const gone = async (url, init) => (url.includes("/runs/5/") ? new Response("{}", { status: 404 }) : g.fetchImpl(url, init));
+  assert.equal((await dispatch(ENV, ...FRI, gone)).run, 6);
+  const only = fake({ runs: [bot()], jobs: [404, {}] });
+  assert.equal((await dispatch(ENV, ...FRI, only.fetchImpl)).outcome, "dispatched");
+});
+
+test("a gate still queued means production, and only a recognised status is reported", async () => {
+  const g = fake({ runs: [bot({ status: "in_progress", conclusion: "anything" })],
+    jobs: [200, { jobs: [{ name: "stage / editorial-gate", status: "queued", conclusion: null }] }] });
+  assert.equal((await dispatch(ENV, ...FRI, g.fetchImpl)).status, "in_progress");
 });
 
 test("a slot delivered on another Manila day sends nothing; later the same day still works", async () => {
@@ -149,7 +165,7 @@ test("bad credentials fail before any request, without echoing them", async () =
 
 test("a refused token or an unreadable run list never starts a run", async () => {
   for (const answers of [{ token: [403, {}] }, { token: [201, {}] }, { token: ["throw"] }, { list: [500, {}] },
-    { list: [200, {}] }, { list: [200, null] }, { list: ["throw"] }, { runs: [bot()], jobs: [404, {}] },
+    { list: [200, {}] }, { list: [200, null] }, { list: ["throw"] }, { runs: [bot()], jobs: [403, {}] },
     { runs: [bot()], jobs: [200, {}] }, { runs: [bot()], jobs: ["throw"] }]) {
     const g = fake(answers);
     await assert.rejects(dispatch(ENV, ...FRI, g.fetchImpl));
@@ -159,7 +175,7 @@ test("a refused token or an unreadable run list never starts a run", async () =>
 
 test("a refused or lost start is reported and never retried in the same slot", async () => {
   for (const start of [[403, {}], [422, {}], [500, {}], [302, null], ["throw"], [200, null], [200, {}],
-    [200, { workflow_run_id: "7" }]]) {
+    [200, { workflow_run_id: "7" }], [200, { workflow_run_id: -1 }]]) {
     const g = fake({ start });
     await assert.rejects(dispatch(ENV, ...FRI, g.fetchImpl));
     assert.equal(g.starts().length, 1);
