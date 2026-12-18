@@ -546,15 +546,18 @@ checking for disabled workflows and cancelled runs.
    files, `src/dispatch.js` and `tests/test_route.py` before merging.
 3. Push, PR, CI, owner's workflow review, merge. Nothing starts: the App exists but its key is not
    yet in any Worker.
-4. Deploy from `hosting/dogear-dispatcher` as committed (inert), checking in the log that only the
+4. Deploy from `hosting/dogear-dispatcher` inert (`7b47b6b1` as committed; from any later `main`, with
+   `--var DISPATCH_ENABLED:false --var DISPATCH_TARGET:staging`), checking in the log that only the
    `dogear-dispatcher` Worker and its four crons were created. Owner converts the key to PKCS#8 and
    sets the three secrets with `wrangler secret put`, then deletes the local key files.
-5. Rehearse on a **Friday only**: before 11:10, `wrangler deploy --var DISPATCH_ENABLED:true` (target
-   stays `staging`). It passes only if the App's run is green, its route line reads
+5. Rehearse on a **Friday only**: before 11:10, from `7b47b6b1` (committed target `staging`),
+   `wrangler deploy --var DISPATCH_ENABLED:true`. From any later `main` the committed target is
+   `production`: a staging rehearsal must then also pass `--var DISPATCH_TARGET:staging`. It passes only if the App's run is green, its route line reads
    `route: staging stage-next -> staging (unattended=1)`, its result is `staged: stage-next`, and the
    proof is saved in the staging publication data. GitHub's cron still stages production.
-   Redeploy the committed, inert config the same day: a staging promote on Monday would raise the
-   watchdog's `WRONG_TARGET`. Done Fri 18 Dec 2026: App run 50215092496 green, staged 2026-12-21 in
+   Turn it off the same day with `wrangler deploy --var DISPATCH_ENABLED:false --var DISPATCH_TARGET:staging`
+   and read back `false` (at the time, `7b47b6b1` as committed did the same): a staging promote on
+   Monday would raise the watchdog's `WRONG_TARGET`. Never "redeploy `main`" to stop it. Done Fri 18 Dec 2026: App run 50215092496 green, staged 2026-12-21 in
    the staging data, slot 2 `not needed`, production untouched; disabled again at 11:44.
 6. A one-line PR sets `DISPATCH_TARGET` `production` and `DISPATCH_ENABLED` `true` (and the config
    test; this PR). From here a redeploy of `main` as committed enables it: to keep it off, deploy with

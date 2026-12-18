@@ -224,6 +224,7 @@ test("the shipped configuration is enabled for production, private, and matches 
   assert.equal(config.workers_dev, false);
   assert.equal(config.preview_urls, false);
   assert.equal(config.routes, undefined);
+  assert.equal(config.route, undefined);
   for (const [name, count] of [["_dogear-publish.yml", 3], ["dogear-stage.yml", 1], ["dogear-promote.yml", 1]]) {
     const text = readFileSync(new URL(`../../../.github/workflows/${name}`, import.meta.url), "utf8");
     assert.equal(text.split(DISPATCHER).length - 1, count, name);
