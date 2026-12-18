@@ -217,10 +217,10 @@ test("the slots are Friday staging and Monday promotion after the rollover, Mani
   assert.deepEqual(times("dogear-promote.yml"), ["Mon 06:10", "Mon 06:40", "Mon 07:40"]);
 });
 
-test("the shipped configuration is inert, private, and matches the slots and the workflows", () => {
+test("the shipped configuration is enabled for production, private, and matches the slots and the workflows", () => {
   const config = JSON.parse(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8").replace(/^\s*\/\/.*$/gm, ""));
   assert.deepEqual(config.triggers.crons, Object.keys(SLOTS));
-  assert.deepEqual(config.vars, { DISPATCH_TARGET: "staging", DISPATCH_ENABLED: "false" });
+  assert.deepEqual(config.vars, { DISPATCH_TARGET: "production", DISPATCH_ENABLED: "true" });
   assert.equal(config.workers_dev, false);
   assert.equal(config.preview_urls, false);
   assert.equal(config.routes, undefined);
