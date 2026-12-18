@@ -1,7 +1,8 @@
 // dogear-dispatcher: starts DOGEAR's existing GitHub workflows on time (PUBLISHING §4d).
 // It only starts them: GitHub still builds, validates, stages and publishes. Separate
 // from the read-only watchdog (dogear-scheduler), which it neither changes nor calls.
-// Inert until DISPATCH_ENABLED is "true" (a reviewed PR). No public URL.
+// Enabled for production by a reviewed PR (PUBLISHING §4d step 6). To stop new starts,
+// suspend the App or deploy with --var DISPATCH_ENABLED:false. No public URL.
 // Secrets, set by the owner with `wrangler secret put`, never committed. They belong to
 // a GitHub App of its own (archievalmariano-dogear-dispatch), installed only on
 // archievalmariano/dogear with Actions: write; never the watchdog's token or alert App:
@@ -21,7 +22,7 @@
     "crons": ["10,40 3 * * FRI", "40 4 * * FRI", "10,40 22 * * SUN", "40 23 * * SUN"]
   },
   "vars": {
-    "DISPATCH_TARGET": "staging",
-    "DISPATCH_ENABLED": "false"
+    "DISPATCH_TARGET": "production",
+    "DISPATCH_ENABLED": "true"
   }
 }
