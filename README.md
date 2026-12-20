@@ -20,7 +20,7 @@ dogear/              stdlib-only Python: dataset, affinity, week, select, issue,
 dogear/publish/      the weekly publisher: registry, transactions, R2, verification (docs/PUBLISHING.md)
 hosting/dogear-site/ Pages Worker serving the registry (shared route vectors with dogear/publish/routes.py)
 hosting/dogear-scheduler/  the read-only watchdog: Cron Triggers that check the weekly runs and alert (never dispatch)
-hosting/dogear-dispatcher/ starts the weekly stage and promote workflows on time (PUBLISHING §4d; not deployed)
+hosting/dogear-dispatcher/ starts the weekly stage and promote workflows on time (PUBLISHING §4d; enabled for production)
 tests/               unittest (Python 3.9+), synthetic data only
 fixtures/            synthetic staging datasets, affinity and policy (never editorial records)
 data/                the publication policy, the firmware contract and the device's trust roots
